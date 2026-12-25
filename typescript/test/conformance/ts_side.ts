@@ -6123,6 +6123,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.retrieval_phrase_ranking = await phraseRanking(graph);
   out.retrieval_rerank = await rerankTiers(graph);
   out.retrieval_plural_seeds = await pluralSeeds(graph);
+  out.retrieval_weak_seeds = await weakSeeds(graph);
   out.search = await searchHits(graph);
   const propertyOrder = new SelfGraph(graph.store, { namespace: `${graph.namespace}_property_order` });
   await propertyOrder.insert.facts({
@@ -7033,6 +7034,28 @@ async function searchHits(graph: SelfGraph): Promise<Record<string, unknown>> {
  * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
  * @return (Promise<Record<string, { seeds: string[]; context: string; verdict: string }>>): for each query, the seed ids, the context, and the checkAnswerable verdict.
  */
+async function weakSeeds(graph: SelfGraph): Promise<Record<string, { entities: string[]; context: string }>> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_weak` });
+  const chain = ["Quartz", "Routekeeper", "Dockside", "Ashgrove"];
+  const entities = chain.map((name) => ({ type: "Thing", name }));
+  const relations = chain.slice(1).map((name, i) => ({
+    from_entity: `thing:${name.toLowerCase()}`,
+    type: "NEEDS",
+    to_entity: `thing:${chain[i]!.toLowerCase()}`,
+  }));
+  for (let i = 0; i < 4; i++) {
+    entities.push({ type: "Thing", name: `Report ${i} of an outage` }, { type: "Thing", name: `Item ${i}` });
+    relations.push({ from_entity: `thing:report-${i}-of-an-outage`, type: "LISTS", to_entity: `thing:item-${i}` });
+  }
+  await g.insert.facts({ entities, relations });
+  const out: Record<string, { entities: string[]; context: string }> = {};
+  for (const strategy of ["bfs", "dfs", "ppr"] as const) {
+    const result = await g.retrieve("Quartz outage", { strategy, max_nodes: 9, budget_tokens: 80 });
+    out[strategy] = { entities: result.subgraph.entities.map((e) => e.id), context: result.context };
+  }
+  return out;
+}
+
 async function pluralSeeds(
   graph: SelfGraph,
 ): Promise<Record<string, { seeds: string[]; context: string; verdict: string }>> {

@@ -198,6 +198,7 @@ const SCORE_DIGITS = 9;
 const GREP_WEIGHT = 1.0;
 const GREP_MIN_ASCII = 3;
 const POOL_FACTOR = 4;
+const WEAK_RESTART = 1e-6;
 const PPR_DAMPING = 0.5;
 const PPR_MAX_ITERATIONS = 50;
 const PPR_TOLERANCE = 1e-6;
@@ -1635,9 +1636,37 @@ const distanceIn = (dist: Map<string, number>): ((id: string) => number) => {
 };
 
 /**
+ * Pick the seeds the query does not name that score below the best, when it names another seed.
+ *
+ * Embedding seeds are matched by meaning rather than by name, so none of them is weak.
+ *
+ * @param scored ([Entity, number][]): the entities the query matched, with their scores, best first.
+ * @param tier (string): the seeding tier that ran.
+ * @param queryTokens (Set<string>): the content tokens from the query.
+ * @param short (Set<string>): the query's one-character tokens, which name an entity whose whole name equals one.
+ * @return (Set<string>): the weak seed ids, empty when the query names no seed.
+ */
+function weakSeeds(
+  scored: [Entity, number][],
+  tier: string,
+  queryTokens: Set<string>,
+  short: Set<string>,
+): Set<string> {
+  if (tier === "embeddings") return new Set();
+  const stems = stemSet(queryTokens);
+  const named = new Set(
+    scored
+      .filter(([e]) => short.has(plain(e.name)) || [e.name, ...e.aliases].some((n) => spells(n, stems, tokens)))
+      .map(([e]) => e.id),
+  );
+  if (!named.size) return new Set();
+  return new Set(scored.filter(([e, score]) => score < scored[0]![1] && !named.has(e.id)).map(([e]) => e.id));
+}
+
+/**
  * Walk the current-relation graph out from the seeds in BFS or DFS order over a per-hop prefetched adjacency cache.
  *
- * A hub is an entity with at least HUB_DEGREE relations. With skipHubs, a hub reached from a seed is kept but not expanded, so the walk never passes through one. An entity's relations whose type the query names are followed first, so maxNodes never cuts them for a hub's other relations.
+ * A hub is an entity with at least HUB_DEGREE relations. With skipHubs, a hub reached from a seed is kept but not expanded, so the walk never passes through one. An entity's relations whose type the query names are followed first, so maxNodes never cuts them for a hub's other relations. The weak seeds are walked after the others, into the room maxNodes leaves, and what only they reach is placed past depth.
  *
  * @param store (GraphPrimitives): the graph reader.
  * @param ns (string): the namespace to traverse.
@@ -1650,6 +1679,7 @@ const distanceIn = (dist: Map<string, number>): ((id: string) => number) => {
  * @param skipHubs (boolean): do not expand hubs other than the seeds.
  * @param detectHubs (boolean): probe the degree of boundary entities whose adjacency was never loaded.
  * @param terms (ReadonlySet<string>): the query's stems.
+ * @param weak (ReadonlySet<string>): the seed ids to walk from after the others.
  * @return ([Map<string, number>, Relation[], Set<string>]): visited entity ids with distance, the relations among them, and the visited hubs.
  */
 async function traverse(
@@ -1664,38 +1694,48 @@ async function traverse(
   skipHubs = false,
   detectHubs = true,
   terms: ReadonlySet<string> = new Set(),
+  weak: ReadonlySet<string> = new Set(),
 ): Promise<[Map<string, number>, Relation[], Set<string>]> {
   const bfs = strategy === "bfs";
-  const adjacency = await prefetch(store, ns, seedIds, depth, prefetchLimit, asOf);
-  const start: Array<[string, number]> = seedIds.map((sid) => [sid, 0]);
-  const frontier: Array<[string, number]> = bfs ? start : start.reverse();
-  let head = 0;
+  const strong = seedIds.filter((sid) => !weak.has(sid));
+  const adjacency = await prefetch(store, ns, strong, depth, prefetchLimit, asOf);
   const dist = new Map<string, number>();
   const relations = new Map<string, Relation>();
-  while (frontier.length > head && dist.size < maxNodes) {
-    const next = bfs ? frontier[head++] : frontier.pop();
-    if (next === undefined) break;
-    const [node, d] = next;
-    if ((dist.get(node) ?? depth + 1) <= d) continue;
-    dist.set(node, d);
-    if (d >= depth) continue;
-    if (!adjacency.has(node)) {
-      const rest = frontier.slice(head);
-      const upcoming = bfs ? rest : rest.reverse();
-      const pending = upcoming.filter(([n, nd]) => nd < depth && !adjacency.has(n)).map(([n]) => n);
-      const batch = [...new Set([node, ...pending])].slice(0, PAGE);
-      for (const [n, rels] of await neighbors(store, ns, batch, asOf)) adjacency.set(n, rels);
-    }
-    if (skipHubs && d > 0 && (adjacency.get(node)?.length ?? 0) >= HUB_DEGREE) continue;
-    let adjacent = adjacency.get(node) ?? [];
-    if (terms.size) {
-      const late = (r: Relation): number => (named(r.type, terms) !== bfs ? 1 : 0);
-      adjacent = [...adjacent].sort((x, y) => late(x) - late(y));
-    }
-    for (const rel of adjacent) {
-      relations.set(rel.id, rel);
-      const other = otherEnd(rel, node);
-      if ((dist.get(other) ?? depth + 1) > d + 1) frontier.push([other, d + 1]);
+  const phases: Array<[number, string[]]> = [
+    [0, strong],
+    [depth + 1, seedIds.filter((sid) => weak.has(sid))],
+  ];
+  for (const [base, starts] of phases) {
+    const start: Array<[string, number]> = starts.map((sid) => [sid, 0]);
+    const frontier: Array<[string, number]> = bfs ? start : start.reverse();
+    let head = 0;
+    const hops = new Map<string, number>();
+    while (frontier.length > head && dist.size < maxNodes) {
+      const next = bfs ? frontier[head++] : frontier.pop();
+      if (next === undefined) break;
+      const [node, d] = next;
+      if ((hops.get(node) ?? depth + 1) <= d) continue;
+      hops.set(node, d);
+      dist.set(node, Math.min(base + d, dist.get(node) ?? base + d));
+      if (d >= depth) continue;
+      if (!adjacency.has(node)) {
+        const rest = frontier.slice(head);
+        const upcoming = bfs ? rest : rest.reverse();
+        const pending = upcoming.filter(([n, nd]) => nd < depth && !adjacency.has(n)).map(([n]) => n);
+        const batch = [...new Set([node, ...pending])].slice(0, PAGE);
+        for (const [n, rels] of await neighbors(store, ns, batch, asOf)) adjacency.set(n, rels);
+      }
+      if (skipHubs && d > 0 && (adjacency.get(node)?.length ?? 0) >= HUB_DEGREE) continue;
+      let adjacent = adjacency.get(node) ?? [];
+      if (terms.size) {
+        const late = (r: Relation): number => (named(r.type, terms) !== bfs ? 1 : 0);
+        adjacent = [...adjacent].sort((x, y) => late(x) - late(y));
+      }
+      for (const rel of adjacent) {
+        relations.set(rel.id, rel);
+        const other = otherEnd(rel, node);
+        if ((hops.get(other) ?? depth + 1) > d + 1) frontier.push([other, d + 1]);
+      }
     }
   }
   const missing = [...dist.keys()].filter((n) => !adjacency.has(n));
@@ -3139,6 +3179,7 @@ async function run(
   const valid = asked === null ? null : await ops.preferencesAsOf(store, ns, asked);
   let seedsScored: [Entity, number][];
   let matched: DecisionTrace[] = [];
+  let weak = new Set<string>();
   let queryTokens: Set<string>;
   let seeded: string;
   let topic = query ?? "";
@@ -3150,6 +3191,7 @@ async function run(
   } else {
     queryTokens = tokens(codeWords(query));
     [seedsScored, seeded] = await seed(graph, store, ns, query, k, seeds, asked, valid);
+    weak = weakSeeds(seedsScored, seeded, queryTokens, shortTokens(query));
     [seedsScored, matched] = await recordSeeds(store, ns, queryTokens, seedsScored, k, asOf, asked, valid);
   }
   const seedIds = seedsScored.map(([e]) => e.id);
@@ -3172,11 +3214,16 @@ async function run(
     skipHubs,
     true,
     terms,
+    weak,
   );
   if (strategy === "ppr") {
     const seedSet = new Set(seedIds);
     const blocked = new Set(skipHubs ? [...hubs].filter((h) => !seedSet.has(h)) : []);
-    const ranked = pprRank(seedsScored, dist.keys(), relations, blocked);
+    const restarts = seedsScored.map(([e, score]): [Entity, number] => [
+      e,
+      weak.has(e.id) ? score * WEAK_RESTART : score,
+    ]);
+    const ranked = pprRank(restarts, dist.keys(), relations, blocked);
     dist = new Map([...ranked].filter(([, rank]) => rank < maxNodes));
     relations = within(relations, dist);
   }
