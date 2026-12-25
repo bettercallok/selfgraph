@@ -7084,12 +7084,12 @@ async function searchHits(graph: SelfGraph): Promise<Record<string, unknown>> {
 }
 
 /**
- * Retrieve by plural and singular words that name an entity's type, name, or a non-Latin word.
+ * Retrieve when the query names one entity and only weakly matches others, under an entity and a token cap.
  *
  * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
- * @return (Promise<Record<string, { seeds: string[]; context: string; verdict: string }>>): for each query, the seed ids, the context, and the checkAnswerable verdict.
+ * @return (Promise<Record<string, unknown>>): for each walk, the collected entity ids and the context, and the context without the caps.
  */
-async function weakSeeds(graph: SelfGraph): Promise<Record<string, { entities: string[]; context: string }>> {
+async function weakSeeds(graph: SelfGraph): Promise<Record<string, unknown>> {
   const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_weak` });
   const chain = ["Quartz", "Routekeeper", "Dockside", "Ashgrove"];
   const entities = chain.map((name) => ({ type: "Thing", name }));
@@ -7102,15 +7102,33 @@ async function weakSeeds(graph: SelfGraph): Promise<Record<string, { entities: s
     entities.push({ type: "Thing", name: `Report ${i} of an outage` }, { type: "Thing", name: `Item ${i}` });
     relations.push({ from_entity: `thing:report-${i}-of-an-outage`, type: "LISTS", to_entity: `thing:item-${i}` });
   }
-  await g.insert.facts({ entities, relations });
-  const out: Record<string, { entities: string[]; context: string }> = {};
+  relations.push({ from_entity: "thing:report-1-of-an-outage", type: "CITES", to_entity: "thing:ashgrove" });
+  const preferences = ["thing:quartz", "thing:report-0-of-an-outage"].map((subject_entity) => ({
+    subject_entity,
+    key: "backup",
+    value_entity: "thing:dockside",
+    stance: "preference" as const,
+  }));
+  const decisions = [
+    { title: "Keep one bus", actor_entity: "thing:quartz" },
+    { title: "File it", actor_entity: "thing:report-0-of-an-outage" },
+  ];
+  await g.insert.facts({ entities, relations, preferences, decisions });
+  const out: Record<string, unknown> = {};
   for (const strategy of ["bfs", "dfs", "ppr"] as const) {
     const result = await g.retrieve("Quartz outage", { strategy, max_nodes: 9, budget_tokens: 80 });
     out[strategy] = { entities: result.subgraph.entities.map((e) => e.id), context: result.context };
+    out[`${strategy}_all`] = (await g.retrieve("Quartz outage", { strategy })).context;
   }
   return out;
 }
 
+/**
+ * Retrieve by plural and singular words that name an entity's type, name, or a non-Latin word.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+ * @return (Promise<Record<string, { seeds: string[]; context: string; verdict: string }>>): for each query, the seed ids, the context, and the checkAnswerable verdict.
+ */
 async function pluralSeeds(
   graph: SelfGraph,
 ): Promise<Record<string, { seeds: string[]; context: string; verdict: string }>> {

@@ -2790,6 +2790,7 @@ async function rerankRecords(
  * @param conflicted (ReadonlySet<string>): the relation ids at an endpoint over a schema max_count, and the preference ids whose subject and key hold another value with the same stance, to mark; marked preferences of a subject come first, newest first, and show when they took effect.
  * @param unsourced (ReadonlySet<string>): the relation, preference, and decision ids with no evidence, to mark and to put after the records they tie with.
  * @param terms (ReadonlySet<string>): the query's stems; relations whose type they name come before the newer relations they tie with.
+ * @param late (ReadonlySet<string>): the entity ids only weak seeds reach; the relations that touch one, its preferences, and the decisions that name no other reached entity come after the others of all three kinds.
  * @return ([string, ContextRecord[]]): the budgeted prompt and its complete records.
  */
 async function assemble(
@@ -2806,6 +2807,7 @@ async function assemble(
   conflicted: ReadonlySet<string>,
   unsourced: ReadonlySet<string>,
   terms: ReadonlySet<string> = new Set(),
+  late: ReadonlySet<string> = new Set(),
 ): Promise<[string, ContextRecord[]]> {
   const { entities, relations, preferences, decisions } = subgraph;
   const nameOf = (id: string): string => names.get(id) ?? id;
@@ -2847,6 +2849,7 @@ async function assemble(
     labels: ContextLabel[] = [],
   ): ContextRecord => ({ kind, id, text, labels, n: null, source_id: null, source_version: null, source_ids: [] });
   let records = Array.from(passages, ([text, id]) => record("passage", id, text));
+  const last: ContextRecord[] = [];
 
   const distOf = distanceIn(dist);
   const seedRank = new Map(seedIds.map((id, i) => [id, i]));
@@ -2874,7 +2877,8 @@ async function assemble(
     if (conflicted.has(r.id)) labels.push("conflict");
     if (unsourced.has(r.id)) labels.push("unsourced");
     if (hubs.has(r.from_entity) || hubs.has(r.to_entity)) labels.push("via_hub");
-    records.push(record("relation", r.id, line, labels));
+    const group = late.has(r.from_entity) || late.has(r.to_entity) ? last : records;
+    group.push(record("relation", r.id, line, labels));
   }
 
   const unmarked = (p: Preference): number => (conflicted.has(p.id) ? 0 : 1);
@@ -2892,7 +2896,7 @@ async function assemble(
     const labels: ContextLabel[] = [];
     if (conflicted.has(p.id)) labels.push("conflict");
     if (unsourced.has(p.id)) labels.push("unsourced");
-    records.push(record("preference", p.id, line, labels));
+    (late.has(p.subject_entity) ? last : records).push(record("preference", p.id, line, labels));
   }
 
   const byDecision = (a: DecisionTrace, b: DecisionTrace): number =>
@@ -2905,7 +2909,9 @@ async function assemble(
     if (d.rationale) parts.push(`rationale ${d.rationale}`);
     const labels: ContextLabel[] = d.status === "reversed" ? ["reversed"] : [];
     if (unsourced.has(d.id)) labels.push("unsourced");
-    records.push(record("decision", d.id, parts.join("; "), labels));
+    const reached = decisionRefs(d).filter((id) => dist.has(id));
+    const group = reached.length && reached.every((id) => late.has(id)) ? last : records;
+    group.push(record("decision", d.id, parts.join("; "), labels));
   }
 
   const shown = entities.filter((e) => !e.placeholder).sort((a, b) => distOf(a.id) - distOf(b.id));
@@ -2915,6 +2921,7 @@ async function assemble(
     ...records.slice(0, passages.size),
     ...lead,
     ...records.slice(passages.size),
+    ...last,
     ...nodes.filter((r) => !lead.includes(r)),
   ];
   if (rerank !== null && records.length) records = await rerank(records);
@@ -3272,6 +3279,7 @@ async function run(
     terms,
     weak,
   );
+  const late = new Set([...dist].filter(([, d]) => d > depth).map(([id]) => id));
   if (strategy === "ppr") {
     const seedSet = new Set(seedIds);
     const blocked = new Set(skipHubs ? [...hubs].filter((h) => !seedSet.has(h)) : []);
@@ -3352,6 +3360,7 @@ async function run(
     new Set(conflicts.flatMap((c) => c.relations)),
     new Set([...relations, ...preferences, ...decisions].map((x) => x.id).filter((id) => !sources.has(id))),
     terms,
+    late,
   );
   await attachSources(store, ns, admitted, sources, read);
   const [context, records] = fitContext(format, { subgraph, records: admitted }, prompt, budgetTokens, countTokens);

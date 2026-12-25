@@ -6537,7 +6537,7 @@ async def weak_seeds(graph):
     """Retrieve when the query names one entity and only weakly matches others, under an entity and a token cap.
 
     @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
-    @return (dict): for each walk, the collected entity ids and the context.
+    @return (dict): for each walk, the collected entity ids and the context, and the context without the caps.
     """
     g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_weak")
     chain = ["Quartz", "Routekeeper", "Dockside", "Ashgrove"]
@@ -6552,11 +6552,23 @@ async def weak_seeds(graph):
         relations.append(
             {"from_entity": f"thing:report-{i}-of-an-outage", "type": "LISTS", "to_entity": f"thing:item-{i}"}
         )
-    await g.insert.facts({"entities": entities, "relations": relations})
+    relations.append({"from_entity": "thing:report-1-of-an-outage", "type": "CITES", "to_entity": "thing:ashgrove"})
+    preferences = [
+        {"subject_entity": s, "key": "backup", "value_entity": "thing:dockside", "stance": "preference"}
+        for s in ("thing:quartz", "thing:report-0-of-an-outage")
+    ]
+    decisions = [
+        {"title": "Keep one bus", "actor_entity": "thing:quartz"},
+        {"title": "File it", "actor_entity": "thing:report-0-of-an-outage"},
+    ]
+    await g.insert.facts(
+        {"entities": entities, "relations": relations, "preferences": preferences, "decisions": decisions}
+    )
     out = {}
     for strategy in ("bfs", "dfs", "ppr"):
         result = await g.retrieve("Quartz outage", strategy=strategy, max_nodes=9, budget_tokens=80)
         out[strategy] = {"entities": [e.id for e in result.subgraph.entities], "context": result.context}
+        out[f"{strategy}_all"] = (await g.retrieve("Quartz outage", strategy=strategy)).context
     return out
 
 

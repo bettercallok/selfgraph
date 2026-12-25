@@ -1,3 +1,4 @@
+import pytest
 from helpers import fresh_graph, run
 
 
@@ -52,6 +53,31 @@ def test_the_context_budget_reaches_the_named_entity_before_weak_seeds():
         "Dockside -[NEEDS]-> Routekeeper",
         "Ashgrove -[NEEDS]-> Dockside",
     ]
+
+
+@pytest.mark.parametrize("strategy", ["bfs", "dfs", "ppr"])
+def test_every_fact_the_named_entity_reaches_comes_before_those_only_weak_seeds_reach(strategy):
+    g = outage_graph("weak-records")
+    report = "thing:report-1-of-an-outage"
+    backup = {"key": "backup", "value_entity": "thing:dockside", "stance": "preference"}
+    run(
+        g.insert.facts(
+            {
+                "relations": [{"from_entity": report, "type": "CITES", "to_entity": "thing:ashgrove"}],
+                "preferences": [{"subject_entity": s, **backup} for s in ("thing:quartz", report)],
+                "decisions": [
+                    {"title": "Keep one bus", "actor_entity": "thing:quartz"},
+                    {"title": "File the outage", "actor_entity": report},
+                ],
+            }
+        )
+    )
+    small = run(g.retrieve("Quartz outage", strategy=strategy, budget_tokens=120)).context
+    assert "Quartz prefers Dockside" in small and "Decision: Keep one bus" in small
+    records = run(g.retrieve("Quartz outage", strategy=strategy)).context_records
+    weak = ["outage" in r.text for r in records if r.kind != "entity"]
+    assert sum(weak) == 8 * 3 + 3
+    assert weak == sorted(weak)
 
 
 def test_every_named_entity_is_walked_before_weak_seeds():

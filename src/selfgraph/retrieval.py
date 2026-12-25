@@ -2519,6 +2519,7 @@ async def _assemble(
     conflicted: Collection[str] = (),
     unsourced: Collection[str] = (),
     terms: frozenset[str] = frozenset(),
+    late: Collection[str] = (),
 ) -> tuple[str, list[ContextRecord]]:
     """Select ordered context records under the prompt token budget.
 
@@ -2542,6 +2543,8 @@ async def _assemble(
         put after the records they tie with.
     @param terms (frozenset[str]): the query's stems; relations whose type they name come before the newer
         relations they tie with.
+    @param late (Collection[str]): the entity ids only weak seeds reach; the relations that touch one, its
+        preferences, and the decisions that name no other reached entity come after the others of all three kinds.
     @return (tuple[str, list[ContextRecord]]): the budgeted prompt and its complete records.
     """
     lines: list[str] = []
@@ -2576,6 +2579,7 @@ async def _assemble(
 
     passage_cap = budget_tokens * _PASSAGE_BUDGET_PERCENT // 100
     records = [ContextRecord(kind="passage", id=cid, text=text) for text, cid in passages.items()]
+    last: list[ContextRecord] = []
 
     far = len(dist) + 1
     seed_rank = {eid: i for i, eid in enumerate(seed_ids)}
@@ -2602,7 +2606,8 @@ async def _assemble(
             labels.append("unsourced")
         if r.from_entity in hubs or r.to_entity in hubs:
             labels.append("via_hub")
-        records.append(ContextRecord(kind="relation", id=r.id, text=line, labels=labels))
+        group = last if r.from_entity in late or r.to_entity in late else records
+        group.append(ContextRecord(kind="relation", id=r.id, text=line, labels=labels))
 
     def pref_rank(p: Preference) -> tuple[int, bool, float, bool]:
         marked = p.id in conflicted
@@ -2625,7 +2630,7 @@ async def _assemble(
         line = f"{subject} {verb} {value} ({p.key}{since})"
         if p.strength is not None:
             line += f" [strength {p.strength}]"
-        records.append(
+        (last if p.subject_entity in late else records).append(
             ContextRecord(
                 kind="preference",
                 id=p.id,
@@ -2647,13 +2652,15 @@ async def _assemble(
         labels = ["reversed"] if d.status == "reversed" else []
         if d.id in unsourced:
             labels.append("unsourced")
-        records.append(ContextRecord(kind="decision", id=d.id, text="; ".join(parts), labels=labels))
+        reached = [eid for eid in _decision_refs(d) if eid in dist]
+        group = last if reached and all(eid in late for eid in reached) else records
+        group.append(ContextRecord(kind="decision", id=d.id, text="; ".join(parts), labels=labels))
 
     entities = sorted((e for e in entities if not e.placeholder), key=lambda e: dist.get(e.id, far))
     nodes = [ContextRecord(kind="entity", id=e.id, text=_entity_line(e)) for e in entities]
     best = seed_ids[0] if seed_ids else None
     lead = [r for e, r in zip(entities, nodes, strict=True) if e.id == best and r.text != f"{e.name} [{e.type}]"]
-    records = [*records[: len(passages)], *lead, *records[len(passages) :], *(r for r in nodes if r not in lead)]
+    records = [*records[: len(passages)], *lead, *records[len(passages) :], *last, *(r for r in nodes if r not in lead)]
     if rerank is not None and records:
         records = await rerank(records)
     cut = False
@@ -2889,6 +2896,7 @@ async def retrieve(
     dist, relations, hubs = await _traverse(
         graph, ns, seed_ids, walk, depth, cap, prefetch, as_of, skip_hubs, terms=terms, weak=weak
     )
+    late = {eid for eid, d in dist.items() if d > depth}
     if strategy == "ppr":
         blocked = hubs - set(seed_ids) if skip_hubs else set()
         restarts = [(e, score * _WEAK_RESTART if e.id in weak else score) for e, score in seeds_scored]
@@ -2954,6 +2962,7 @@ async def retrieve(
         {rid for c in conflicts for rid in c.relations},
         {x.id for group in (relations, preferences, decisions) for x in group if x.id not in sources},
         terms,
+        late,
     )
     await _attach_sources(graph, ns, records, sources, read)
     subgraph = Subgraph(entities=entities, relations=relations, preferences=preferences, decisions=decisions)

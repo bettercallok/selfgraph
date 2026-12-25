@@ -69,6 +69,27 @@ function suite(spec: StoreSpec): void {
     ]);
   });
 
+  it.each(["bfs", "dfs", "ppr"] as const)("puts facts only weak seeds reach last (%s)", async (strategy) => {
+    const g = await graph();
+    const report = "thing:report-1-of-an-outage";
+    const backup = { key: "backup", value_entity: "thing:dockside", stance: "preference" as const };
+    await g.insert.facts({
+      relations: [{ from_entity: report, type: "CITES", to_entity: "thing:ashgrove" }],
+      preferences: ["thing:quartz", report].map((subject_entity) => ({ subject_entity, ...backup })),
+      decisions: [
+        { title: "Keep one bus", actor_entity: "thing:quartz" },
+        { title: "File the outage", actor_entity: report },
+      ],
+    });
+    const small = (await g.retrieve("Quartz outage", { strategy, budget_tokens: 120 })).context;
+    expect(small).toContain("Quartz prefers Dockside");
+    expect(small).toContain("Decision: Keep one bus");
+    const records = (await g.retrieve("Quartz outage", { strategy })).context_records;
+    const weak = records.filter((r) => r.kind !== "entity").map((r) => r.text.includes("outage"));
+    expect(weak.filter(Boolean)).toHaveLength(8 * 3 + 3);
+    expect(weak.indexOf(true)).toBe(weak.length - (8 * 3 + 3));
+  });
+
   it("walks every named entity before weak seeds", async () => {
     const g = await graph();
     const found = await collected(g, "Is the Quartz outage hitting Harbor or R?", 10);
