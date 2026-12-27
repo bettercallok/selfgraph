@@ -853,3 +853,22 @@ def test_read_only_store_on_a_missing_file_is_database_not_found(tmp_path):
         SQLiteStore(str(path), read_only=True)
     assert (raised.value.code, raised.value.field) == ("database_not_found", "uri")
     assert not path.exists()
+
+
+def test_many_entities_are_written_and_keyed_in_blocks(tmp_path):
+    store = SQLiteStore(str(tmp_path / "blocks.sqlite"))
+    g = SelfGraph(store=store, namespace="sq")
+    run(g.initialize())
+    statements = []
+    execute = store._execute
+    store._execute = lambda sql, *args: statements.append(sql) or execute(sql, *args)
+    facts = {"entities": [{"type": kind, "name": f"{kind} {i}"} for kind in ("Person", "Company") for i in range(300)]}
+    run(g.insert.facts(facts))
+    assert len([sql for sql in statements if sql.startswith(("INSERT", "DELETE"))]) < 60
+    rows = {
+        table: run(store._rows(f"SELECT count(DISTINCT id) AS n FROM {table}"))[0]["n"]
+        for table in ("entity_keys", "entity_terms_v5", "entity_terms_v5_dirty")
+    }
+    assert rows == {"entity_keys": 600, "entity_terms_v5": 600, "entity_terms_v5_dirty": 0}
+    assert [m.entity.id for m in run(g.entities.find("Company 299", limit=1))] == ["company:company-299"]
+    run(g.close())

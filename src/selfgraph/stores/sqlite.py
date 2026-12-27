@@ -14,7 +14,8 @@ import weakref
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager, suppress
-from functools import partial
+from functools import lru_cache, partial
+from itertools import chain
 from typing import Any, TypeVar
 
 from .._serde import L_ENTITY
@@ -43,7 +44,7 @@ _LIVE: weakref.WeakSet[SQLiteStore] = weakref.WeakSet()
 
 _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS nodes(ns TEXT NOT NULL, id TEXT NOT NULL, label TEXT NOT NULL, doc TEXT NOT NULL, "
-    "PRIMARY KEY(ns, id)) WITHOUT ROWID",
+    "PRIMARY KEY(ns, id))",
     "CREATE INDEX IF NOT EXISTS nodes_label ON nodes(label, ns, id)",
     "CREATE TABLE IF NOT EXISTS edges(seq INTEGER PRIMARY KEY, ns TEXT NOT NULL, sid TEXT, etype TEXT NOT NULL, "
     "from_id TEXT NOT NULL, to_id TEXT NOT NULL, is_current INTEGER, revision INTEGER, doc TEXT NOT NULL)",
@@ -108,12 +109,12 @@ _PROPERTY_INDEXES = tuple(
 _SCHEMA_NAMES = frozenset(re.findall(r"EXISTS (\w+)", " ".join((*_SCHEMA, *_PROPERTY_INDEXES, *_KEY_SCHEMA))))
 _READONLY = "attempt to write a readonly database"
 _BATCH = 500
+_ROWS = 200
 _BUSY_MS = 5000
 _NO_CYPHER = "the sqlite store cannot run Cypher; it has no Cypher engine, so read through the typed calls"
 
 
-def _jv(value: object) -> str:
-    return json.dumps(value, ensure_ascii=False, default=str)
+_jv = json.JSONEncoder(ensure_ascii=False, default=str).encode
 
 
 def _path(key: str, what: str = "property name") -> str:
@@ -132,6 +133,12 @@ def _plan_column(alias: str, field: str) -> str:
 
 def _marks(values: list[Any]) -> str:
     return ", ".join("?" * len(values))
+
+
+@lru_cache(maxsize=1024)
+def _values(rows: int, columns: int) -> str:
+    """The placeholders of a multi-row insert. @return (str): one parenthesized group per row."""
+    return ", ".join([f"({', '.join('?' * columns)})"] * rows)
 
 
 def _flag(value: object) -> int | None:
@@ -227,8 +234,11 @@ def _connect(path: str, read_only: bool = False, busy_ms: int = 5000) -> sqlite3
     conn = sqlite3.connect(target, isolation_level=None, check_same_thread=False, uri=read_only)
     conn.execute(f"PRAGMA busy_timeout = {busy_ms}")
     if path != ":memory:" and not read_only:
+        conn.execute("PRAGMA page_size = 16384")
         _while_locked(lambda: conn.execute("PRAGMA journal_mode = WAL"), busy_ms)
         conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("PRAGMA wal_autocheckpoint = 2048")
+        conn.execute("PRAGMA cache_size = -16384")
         conn.execute("PRAGMA secure_delete = ON")
     conn.row_factory = sqlite3.Row
     return conn
@@ -494,7 +504,7 @@ class SQLiteStore(AutoCommitStore):
                     "SELECT ns, id, doc FROM nodes WHERE label = ?", (L_ENTITY,)
                 ).fetchall():
                     with suppress(ValueError):
-                        self._write_keys(ns, id, json.loads(doc))
+                        self._write_keys(ns, {id: json.loads(doc)})
             if _TERM_NAMES - self._schema_names():
                 try:
                     self._create_terms()
@@ -503,17 +513,42 @@ class SQLiteStore(AutoCommitStore):
                         raise
         return self._schema_names()
 
-    def _write_keys(self, ns: str, id: str, props: dict) -> None:
-        """Replace the key rows of one entity, one per lookup key, so entities_matching reads it without a scan.
+    def _insert(self, into: str, rows: list[tuple], conflict: str = "") -> None:
+        """Insert rows a block per statement, since a statement per row costs more than the row.
 
-        @param ns (str): namespace.
-        @param id (str): the entity id.
-        @param props (dict): the encoded entity properties.
+        @param into (str): the table and its columns.
+        @param rows (list[tuple]): one value per column.
+        @param conflict (str): the ON CONFLICT clause, or "" for none.
         @return (None): nothing.
         """
-        self._execute("DELETE FROM entity_keys WHERE ns = ? AND id = ?", (ns, id))
-        rows = [(ns, key, id) for key in sorted(entity_keys(props))]
-        self._sqlite(self._conn.executemany, "INSERT INTO entity_keys(ns, key, id) VALUES (?, ?, ?)", rows)
+        for at in range(0, len(rows), _ROWS):
+            block = rows[at : at + _ROWS]
+            values = _values(len(block), len(block[0]))
+            self._execute(f"INSERT INTO {into} VALUES {values}{conflict}", list(chain.from_iterable(block)))
+
+    def _index_entities(self, ns: str, entities: Mapping[str, dict]) -> None:
+        """Replace the lookup-key and answer-key rows of some entities, so neither table needs a scan to be read.
+
+        @param ns (str): namespace.
+        @param entities (Mapping[str, dict]): the encoded entity properties by id, at most one batch.
+        @return (None): nothing.
+        """
+        if self._keyed:
+            self._write_keys(ns, entities)
+        if self._termed:
+            self._write_terms(ns, entities)
+
+    def _write_keys(self, ns: str, entities: Mapping[str, dict]) -> None:
+        """Replace the key rows of some entities, one per lookup key, so entities_matching reads them without a scan.
+
+        @param ns (str): namespace.
+        @param entities (Mapping[str, dict]): the encoded entity properties by id, at most one batch.
+        @return (None): nothing.
+        """
+        ids = list(entities)
+        self._execute(f"DELETE FROM entity_keys WHERE ns = ? AND id IN ({_marks(ids)})", [ns, *ids])
+        rows = sorted((ns, key, id) for id, props in entities.items() for key in entity_keys(props))
+        self._insert("entity_keys(ns, key, id)", rows)
 
     def _create_schema(self) -> None:
         """Set up the schema, rechecking it between lock attempts so processes opening a new file at once pass."""
@@ -531,20 +566,21 @@ class SQLiteStore(AutoCommitStore):
         for stmt in _TERMS:
             self._execute(stmt)
         for row in self._fetch("SELECT ns, id, doc FROM nodes WHERE label = ?", (L_ENTITY,)):
-            self._write_terms(row["ns"], row["id"], json.loads(row["doc"]))
+            self._write_terms(row["ns"], {row["id"]: json.loads(row["doc"])})
 
-    def _write_terms(self, ns: str, id: str, props: dict) -> None:
-        """Replace an entity's rows in the answer-key table with the keys of its names.
+    def _write_terms(self, ns: str, entities: Mapping[str, dict]) -> None:
+        """Replace some entities' rows in the answer-key table with the keys of their names.
 
         @param ns (str): namespace.
-        @param id (str): entity id.
-        @param props (dict): the entity's encoded properties.
+        @param entities (Mapping[str, dict]): the encoded entity properties by id, at most one batch.
         @return (None): nothing.
         """
-        self._drop_terms(ns, [id])
-        names = [props.get("name"), *(props.get("aliases") or [])]
-        for key in sorted(answer_keys(n for n in names if isinstance(n, str))):
-            self._execute("INSERT INTO entity_terms_v5(ns, key, id) VALUES (?, ?, ?)", (ns, key, id))
+        self._drop_terms(ns, list(entities))
+        rows = []
+        for id, props in entities.items():
+            names = [props.get("name"), *(props.get("aliases") or [])]
+            rows += [(ns, key, id) for key in answer_keys(n for n in names if isinstance(n, str))]
+        self._insert("entity_terms_v5(ns, key, id)", sorted(rows))
 
     def _drop_terms(self, ns: str, ids: list[str]) -> None:
         """Delete some entities' rows from the answer-key table and its table of changed entities.
@@ -581,11 +617,11 @@ class SQLiteStore(AutoCommitStore):
                         if not isinstance(props, dict):
                             raise stored_data_error({"id": row["id"], "ns": ns})
                     if self._keyed:
-                        self._write_keys(ns, row["id"], props)
+                        self._write_keys(ns, {row["id"]: props})
                     if row["doc"] is None:
                         self._drop_terms(ns, [row["id"]])
                     else:
-                        self._write_terms(ns, row["id"], props)
+                        self._write_terms(ns, {row["id"]: props})
         except StoreError as exc:
             if isinstance(exc, TransientError) or exc.code == "read_only_store":
                 return False
@@ -639,6 +675,18 @@ class SQLiteStore(AutoCommitStore):
     async def upsert_node(self, ns: str, label: str, id: str, props: dict, *, extra_label: str | None = None) -> None:
         await self.upsert_nodes(ns, label, [(id, props)], extra_label=extra_label)
 
+    async def upsert_typed_nodes(self, ns: str, label: str, by_type: Mapping[str, list[tuple[str, dict]]]) -> None:
+        """Merge the nodes of several types in one call, since the node table has no second label to group them by.
+
+        @param ns (str): namespace.
+        @param label (str): node label.
+        @param by_type (Mapping[str, list[tuple[str, dict]]]): (node id, properties) pairs by type.
+        @return (None): nothing.
+        """
+        for type in by_type:
+            quote_label(type)
+        await self.upsert_nodes(ns, label, [row for rows in by_type.values() for row in rows])
+
     async def upsert_nodes(
         self, ns: str, label: str, rows: list[tuple[str, dict]], *, extra_label: str | None = None
     ) -> None:
@@ -657,16 +705,15 @@ class SQLiteStore(AutoCommitStore):
 
         def write() -> None:
             with self._atomic():
-                for id, props in rows:
-                    self._execute(
-                        "INSERT INTO nodes(ns, id, label, doc) VALUES (?, ?, ?, ?) "
-                        "ON CONFLICT(ns, id) DO UPDATE SET label = excluded.label, doc = excluded.doc",
-                        (ns, id, label, _jv(props)),
+                for at in range(0, len(rows), _ROWS):
+                    batch = rows[at : at + _ROWS]
+                    self._insert(
+                        "nodes(ns, id, label, doc)",
+                        [(ns, id, label, _jv(props)) for id, props in batch],
+                        " ON CONFLICT(ns, id) DO UPDATE SET label = excluded.label, doc = excluded.doc",
                     )
-                    if self._keyed and label == L_ENTITY:
-                        self._write_keys(ns, id, props)
-                    if label == L_ENTITY and self._termed:
-                        self._write_terms(ns, id, props)
+                    if label == L_ENTITY:
+                        self._index_entities(ns, dict(batch))
 
         await self._off(write)
 
