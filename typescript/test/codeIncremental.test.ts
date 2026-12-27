@@ -9,9 +9,11 @@ import type { GraphAccess } from "../src/access.js";
 import { watchCode } from "../src/cli.js";
 import * as files from "../src/code/files.js";
 import { available } from "../src/code/parse.js";
-import type { CodeIndexResult, SelfGraph } from "../src/index.js";
+import { type CodeIndexResult, KuzuStore, SelfGraph } from "../src/index.js";
 import { epochMicros } from "../src/internal/time.js";
 import { callTool, close, configure } from "../src/mcp.js";
+import { currentVersions } from "../src/ops.js";
+import * as provenance from "../src/provenance.js";
 import { DEFAULT_SETTINGS } from "../src/runtime.js";
 import { buildCli, cliError, freshGraphs, KUZU_SPEC, runCli, tempDir, tempKuzu, uniqueNs } from "./helpers.js";
 
@@ -60,6 +62,40 @@ describe.skipIf(!available("python"))("incremental code index", () => {
   const uri = tempKuzu("sg-code-mcp-");
   afterAll(close);
   beforeAll(buildCli);
+
+  for (const point of ["recordSource", "linkVersion"] as const) {
+    const path = tempKuzu("sg-code-retry-");
+    it(`retries an unlinked version after interruption at ${point}`, async () => {
+      const root = tree(join(dir, point), { "a.py": "def twice(x):\n    return x * 2\n" });
+      const error = new Error("interrupted index");
+      const record = provenance.recordSource;
+      const spy =
+        point === "recordSource"
+          ? vi.spyOn(provenance, point).mockImplementationOnce(async (...args) => {
+              await record(...args);
+              throw error;
+            })
+          : vi.spyOn(provenance, point).mockRejectedValueOnce(error);
+      try {
+        await using graph = new SelfGraph(new KuzuStore(path));
+        await expect(graph.code.index(root)).rejects.toThrow("interrupted index");
+      } finally {
+        spy.mockRestore();
+      }
+
+      await using graph = new SelfGraph(new KuzuStore(path));
+      const { graph: access } = graph.code as unknown as { graph: GraphAccess };
+      const linked = () => access.read((store, ns) => currentVersions(store, ns, "a.py"));
+      expect(await linked()).toEqual([]);
+      tree(root, { "b.py": "def other():\n    pass\n" });
+      const retry = await graph.code.index(root);
+      expect(statuses(retry)).toEqual({ "a.py": "added", "b.py": "added" });
+      expect(await linked()).toEqual([retry.files[0]!.source_version]);
+      const source = await graph.sources.get("a.py");
+      expect([source?.versions.length, source?.entities, source?.relations]).toEqual([1, 2, 1]);
+      expect((await graph.code.index(root)).files.map((f) => f.status)).toEqual(["unchanged", "unchanged"]);
+    });
+  }
 
   it("writes nothing on a second run over unchanged files", async () => {
     const g = open();

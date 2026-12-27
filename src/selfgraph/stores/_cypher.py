@@ -10,8 +10,6 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
-from neo4j.graph import Node, Path, Relationship
-
 from .._cypher_guard import check_run_limits
 from .._ops import _batches
 from .._serde import L_EDGE_KEY, L_ENTITY, L_ENTITY_KEY, L_EVIDENCE, LABELS, decode_entity
@@ -324,6 +322,8 @@ def _to_json(value: object) -> object:
     """
     if value is None or type(value) in (str, int, float, bool):
         return value
+    from neo4j.graph import Node, Path, Relationship
+
     if isinstance(value, Node | Relationship):
         return graph_properties(value.items(), _to_json)
     if isinstance(value, Path):

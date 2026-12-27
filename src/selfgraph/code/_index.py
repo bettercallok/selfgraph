@@ -14,11 +14,11 @@ from typing_extensions import Unpack
 
 from .. import _ops
 from .._redact import redacted_warning
-from .._serde import L_ENTITY, L_EVIDENCE, L_SOURCE_VERSION, decode_entity, now
+from .._serde import L_ENTITY, L_EVIDENCE, L_SOURCE, L_SOURCE_VERSION, R_HAS_VERSION, decode_entity, now
 from .._telemetry import counted
 from .._tracing import code_index_attributes, traced_method
 from ..errors import ValidationError, install_command
-from ..ids import canonical_entity_id, content_hash, source_version_id, type_name
+from ..ids import canonical_entity_id, content_hash, source_node_id, source_version_id, type_name
 from ..models import (
     ChangeImpactResult,
     CodeFile,
@@ -177,7 +177,7 @@ def _parse_all(files: list[SourceFile]) -> list[FileModel | None]:
 
 
 async def _current_versions(reader: GraphPrimitives, ns: str, source_ids: list[str]) -> dict[str, list[str]]:
-    """Read the versions no other version replaced of many sources at once, oldest first per source.
+    """Read the linked versions no other version replaced of many sources at once, oldest first per source.
 
     @param reader (GraphPrimitives): the graph reader.
     @param ns (str): the namespace.
@@ -185,9 +185,16 @@ async def _current_versions(reader: GraphPrimitives, ns: str, source_ids: list[s
     @return (dict[str, list[str]]): each source's current version ids, for the sources that have any.
     """
     versions: dict[str, list[str]] = {}
-    rows = await _ops._nodes_where(reader, ns, L_SOURCE_VERSION, "source_id", source_ids)
+    if len(source_ids) == 1:
+        source = source_ids[0]
+        current = await _ops.current_versions(reader, ns, source)
+        return {source: current} if current else {}
+    sources = {source_node_id(source): source for source in source_ids}
+    links = await _ops._edges_into(reader, ns, L_SOURCE, L_SOURCE_VERSION, "from_in", list(sources), type=R_HAS_VERSION)
+    linked = {edge["to_id"]: sources[edge["from_id"]] for edge in links}
+    rows = (await _ops._nodes_by_id(reader, ns, L_SOURCE_VERSION, list(linked))).values()
     for row in sorted(rows, key=lambda row: (row["created_at"], row["id"])):
-        if row.get("replaced_by") is None:
+        if row.get("replaced_by") is None and linked[row["id"]] == row["source_id"]:
             versions.setdefault(row["source_id"], []).append(row["id"])
     return versions
 

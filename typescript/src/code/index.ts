@@ -8,7 +8,7 @@ import { comparePy, pyRepr, utf8 } from "../internal/py.js";
 import { countMethods } from "../internal/telemetry.js";
 import { now } from "../internal/time.js";
 import { codeIndexAttributes, traced } from "../internal/tracing.js";
-import { L_ENTITY, L_EVIDENCE, L_SOURCE_VERSION } from "../labels.js";
+import { L_ENTITY, L_EVIDENCE, L_SOURCE, L_SOURCE_VERSION, R_HAS_VERSION } from "../labels.js";
 import {
   type ChangeImpactResult,
   type CodeFile,
@@ -169,7 +169,7 @@ interface RunOutput {
 type SourceState = [Map<string, Record<string, unknown>>, Map<string, string[]>];
 
 /**
- * Read the versions no other version replaced of many sources at once, oldest first per source.
+ * Read the linked versions no other version replaced of many sources at once, oldest first per source.
  *
  * @param store (GraphPrimitives): the graph reader.
  * @param ns (string): the namespace.
@@ -181,11 +181,27 @@ async function currentVersions(
   ns: string,
   sourceIds: string[],
 ): Promise<Map<string, string[]>> {
-  const rows = await ops.nodesWhere(store, ns, L_SOURCE_VERSION, "source_id", sourceIds);
+  if (sourceIds.length === 1) {
+    const source = sourceIds[0]!;
+    const current = await ops.currentVersions(store, ns, source);
+    return current.length ? new Map([[source, current]]) : new Map();
+  }
+  const sources = new Map(sourceIds.map((source) => [sourceNodeId(source), source]));
+  const linked = new Map<string, string>();
+  for (const from_in of ops.batches([...sources.keys()])) {
+    const links = await ops.allEdges(store, ns, {
+      from_label: L_SOURCE,
+      to_label: L_SOURCE_VERSION,
+      type: R_HAS_VERSION,
+      from_in,
+    });
+    for (const edge of links) linked.set(edge.to_id, sources.get(edge.from_id)!);
+  }
+  const rows = [...(await ops.nodesById(store, ns, L_SOURCE_VERSION, [...linked.keys()])).values()];
   const versions = new Map<string, string[]>();
   rows.sort((a, b) => comparePy(String(a.created_at), String(b.created_at)) || comparePy(String(a.id), String(b.id)));
   for (const row of rows) {
-    if (row.replaced_by != null) continue;
+    if (row.replaced_by != null || linked.get(String(row.id)) !== row.source_id) continue;
     const id = String(row.source_id);
     versions.set(id, [...(versions.get(id) ?? []), String(row.id)]);
   }

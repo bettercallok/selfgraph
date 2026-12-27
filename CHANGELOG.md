@@ -23,10 +23,12 @@ under Unreleased here.
 - `check_answerable` counts a term as covered when a string property value holds it, so its verdict can change (#1956).
 - **Python:** `--prop`, `--set`, and `--param` fail with `invalid_argument` on a number too large for a float, such as `1e400`, instead of storing it as text (#2014).
 - `search -`, `retrieve -`, and `query -` read the query from stdin instead of using `-` as the query (#2014).
+- **Python:** `import selfgraph` and commands on SQLite or Kuzu no longer load the Neo4j driver (#2136).
 
 ### Fixed
 
 - `check_citations` reads a number with a superscript, subscript, or fraction as one number: `10²` is held by `10²`, and not by `102` or by a `10` and a `2` apart, and `1½` not by `11/2` (#1864).
+- `code.index` finishes a file whose earlier run was stopped part way, instead of reporting it `unchanged` or skipping it as `source_taken`. (#2136).
 
 ## 0.4.0
 
