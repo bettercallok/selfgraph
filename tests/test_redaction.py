@@ -1,4 +1,5 @@
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -41,6 +42,14 @@ def test_hex_provider_tokens_are_masked():
     hexed = "0123456789abcdef"
     text = f"dop_v1_{hexed * 4} shpat_{hexed * 2} dapi{hexed * 2}"
     assert redactor(True).mask(text) == ("[redacted] [redacted] [redacted]", 3, 0)
+
+
+def test_masking_long_text_stays_linear():
+    for part in ("key-a", "sk.eyJ", "dp.st.", "MTAx.", "&sig=%", "secret_", '"auth":"aaaa', "Authorization: Token a"):
+        for text in (part * (40_000 // len(part)), part + "a" * 40_000 + "!"):
+            started = time.perf_counter()
+            redactor(True).mask(text)
+            assert time.perf_counter() - started < 5, part
 
 
 def test_sync_masks_secrets_before_the_llm_the_store_and_history_see_them():

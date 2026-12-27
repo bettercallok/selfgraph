@@ -92,6 +92,25 @@ it("masks hex provider tokens", () => {
   expect(redactor(true)!.mask(text)).toEqual(["[redacted] [redacted] [redacted]", 3, 0]);
 });
 
+it("masks long text in linear time", () => {
+  for (const part of [
+    "key-a",
+    "sk.eyJ",
+    "dp.st.",
+    "MTAx.",
+    "&sig=%",
+    "secret_",
+    '"auth":"aaaa',
+    "Authorization: Token a",
+  ]) {
+    for (const text of [part.repeat(40_000 / part.length), `${part}${"a".repeat(40_000)}!`]) {
+      const started = performance.now();
+      redactor(true)!.mask(text);
+      expect(performance.now() - started, part).toBeLessThan(5000);
+    }
+  }
+});
+
 it("lets extra patterns reuse a group name", () => {
   expect(redactor([String.raw`(?<v>ACME-\d+)`, String.raw`(?<v>CORP-\d+)`])!.mask("ACME-1 and CORP-2")).toEqual([
     "[redacted] and [redacted]",

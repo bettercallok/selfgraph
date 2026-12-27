@@ -655,10 +655,15 @@ history:
   `github_pat_`, `glpat-`, `glrt-`, `gldt-`, `glptt-`, `xoxa-`, `xoxb-`,
   `xoxe-`, `xoxp-`, `xoxr-`, `xapp-`, `AKIA`, `ASIA`, `AIza`, `hf_`, `npm_`,
   `pypi-`, `SG.`, `ya29.`, `dop_v1_`, `doo_v1_`, `dor_v1_`, `shpat_`,
-  `shpca_`, `shppa_`, `shpss_`, `dapi`, `gsk_`, `lin_api_`, `lin_oauth_`), a
-  JSON Web Token (`eyJ...` in three dotted parts), a Telegram bot token
-  (`123456789:AA...`, also inside an `api.telegram.org/bot...` URL), a PEM
-  or PGP private key block, a `Bearer` token, an `Authorization: Basic` credential,
+  `shpca_`, `shppa_`, `shpss_`, `dapi`, `gsk_`, `lin_api_`, `lin_oauth_`,
+  `GOCSPX-`, `hvs.`, `hvb.`, `hvr.`, `ATATT3`, `ntn_`, `secret_` and 43
+  characters, `sbp_`, `PMAK-`, `r8_`, `SK` and 32 hex digits, `key-` and 32
+  characters, `sk.eyJ`, `AGE-SECRET-KEY-1`, `dp.st.` and the other Doppler
+  prefixes), a JSON Web Token (`eyJ...` in three dotted parts), a Telegram bot
+  token (`123456789:AA...`, also inside an `api.telegram.org/bot...` URL), a
+  Discord bot token, a PEM or PGP private key block, a `Bearer` token, an
+  `Authorization: Basic` or `Authorization: Token` credential, the base64
+  `"auth"` value of a Docker `config.json`, the `sig=` of an Azure SAS URL,
   the secret path of a Slack (`hooks.slack.com/services/`) or Discord
   (`discord.com/api/webhooks/`) webhook URL, and the password of a URI such
   as `postgres://user:pass@host` (up to the last `@` before the host) become
