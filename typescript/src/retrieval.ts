@@ -2317,7 +2317,7 @@ async function recordSeeds(
  * @param stems (Set<string>): the query's stems.
  * @param synonyms (boolean): also match the schema's synonyms.
  * @param partial (boolean): when the query spells no type, take those whose name holds every query stem.
- * @return ([string[], Set<string>]): the matching types, sorted, and the stems of the names that matched.
+ * @return ([string[], Set<string>]): the matching types, sorted, and the stems of the names that matched. A name of a type with no stored relation gives neither.
  */
 function queriedTypes(
   stored: Iterable<string>,
@@ -2327,6 +2327,10 @@ function queriedTypes(
   synonyms: boolean,
   partial: boolean,
 ): [string[], Set<string>] {
+  const forms = [...new Set(stored)]
+    .sort(comparePy)
+    .map((type): [string, string[]] => [type, [...relationTypeForms(type, schema)]]);
+  const held = new Set(forms.flatMap(([, names]) => names));
   const named = new Set<string>();
   const words = new Set<string>();
   if (synonyms) {
@@ -2334,14 +2338,13 @@ function queriedTypes(
     const said = [phrase(query)];
     for (const [form, terms] of schemaForms(schema).relation) {
       if (!spells(form, stems, tokens) || !says(form, phrases, said)) continue;
-      for (const [term] of terms) for (const name of relationTypeForms(term, schema)) named.add(name);
+      const names = terms.flatMap(([term]) => [...relationTypeForms(term, schema)]).filter((n) => held.has(n));
+      if (!names.length) continue;
+      for (const name of names) named.add(name);
       for (const word of stemSet(tokens(form))) words.add(word);
     }
   }
-  const forms = [...new Set(stored)]
-    .sort(comparePy)
-    .map((type): [string, string[]] => [type, [...relationTypeForms(type, schema)]]);
-  const spelled = new Set(forms.flatMap(([, names]) => names.filter((n) => spells(n, stems, tokens))));
+  const spelled = new Set([...held].filter((n) => spells(n, stems, tokens)));
   const found = forms.filter(([, names]) => names.some((n) => named.has(n) || spelled.has(n)));
   if (found.length || !partial) {
     for (const name of spelled) for (const word of stemSet(tokens(name))) words.add(word);
@@ -2355,9 +2358,38 @@ function queriedTypes(
 }
 
 /**
+ * List the relation types a read may find, kept on the graph until the namespace's write token changes.
+ *
+ * @param graph (GraphAccess): the open graph.
+ * @param store (GraphPrimitives): the graph reader.
+ * @param ns (string): the namespace to read.
+ * @param asked (AsOf | null): the time the caller asked for, or null for a default read.
+ * @return (Iterable<string> | null): the current types, or with asked the types of every relation version, or null for a namespace with no index.
+ */
+async function storedRelationTypes(
+  graph: GraphAccess,
+  store: GraphPrimitives,
+  ns: string,
+  asked: ops.AsOf | null,
+): Promise<Iterable<string> | null> {
+  if (asked === null) {
+    const index = await answerIndex(graph, store, ns);
+    return index === null ? null : (await index[1]()).relation_types;
+  }
+  if ((await seedIndex(store, ns, graph.seedIndex)) === null) return null;
+  const token = graph.seedIndex.get(ns)![0];
+  let held = graph.relationTypes.get(ns);
+  if (held === undefined || held[0] !== token) {
+    held = [token, await ops.relationTypesEver(store, ns)];
+    graph.relationTypes.set(ns, held);
+  }
+  return held[1];
+}
+
+/**
  * Seed the entities at both ends of the relations whose type the query names.
  *
- * A store that reads seed candidates, and a current read of a namespace with no answer index, give no seeds, since listing their relation types would read every relation. Nor does a query whose other words match a seed: `who owns payments` asks about the payments entity, not about every OWNS relation.
+ * A store that reads seed candidates and a namespace with no seed index give no seeds, since listing their relation types would read every relation. Nor does a query whose other words match a seed: `who owns payments` asks about the payments entity, not about every OWNS relation. A type with no relation at the time of the read is ignored.
  *
  * @param graph (GraphAccess): the open graph.
  * @param store (GraphPrimitives): the graph reader.
@@ -2388,23 +2420,24 @@ async function relationSeeds(
   const stems = stemSet(queryTokens);
   const room = Math.min(RELATION_SEEDS, k - scored.length);
   if (!stems.size || room <= 0 || store.seedCandidates !== undefined) return [];
-  let stored: string[];
-  if (asked !== null) stored = (await scanRelations(store, ns, asked)).map((r) => r.type);
-  else {
-    const index = await answerIndex(graph, store, ns);
-    if (index === null) return [];
-    stored = (await index[1]()).relation_types;
+  const stored = await storedRelationTypes(graph, store, ns, asked);
+  if (stored === null) return [];
+  const docs = scored.map(([entity]) => entityDoc(entity));
+  const read = new Map<string, Relation[]>();
+  let types: string[];
+  while (true) {
+    const live = [...stored].filter((t) => read.get(t)?.length !== 0);
+    const [named, words] = queriedTypes(live, graph.schema, query, stems, synonyms, !scored.length);
+    const others = new Set([...queryTokens].filter((t) => !words.has(stem(t))));
+    if (docs.some(([folded, doc]) => matched(others, folded, stemSet(doc)).length)) return [];
+    types = named.slice(0, RELATION_SEEDS);
+    const unread = types.filter((t) => !read.has(t));
+    if (!unread.length) break;
+    for (const type of unread) {
+      read.set(type, await ops.listRelations(store, ns, { type, skip: 0, limit: RELATION_SEEDS, at: asOf }));
+    }
   }
-  const [types, words] = queriedTypes(stored, graph.schema, query, stems, synonyms, !scored.length);
-  const others = new Set([...queryTokens].filter((t) => !words.has(stem(t))));
-  for (const [entity] of scored) {
-    const [folded, doc] = entityDoc(entity);
-    if (matched(others, folded, stemSet(doc)).length) return [];
-  }
-  const listed: Relation[][] = [];
-  for (const type of types.slice(0, RELATION_SEEDS)) {
-    listed.push(await ops.listRelations(store, ns, { type, skip: 0, limit: RELATION_SEEDS, at: asOf }));
-  }
+  const listed = types.map((t) => read.get(t)!);
   const have = new Set(scored.map(([e]) => e.id));
   const ids = new Set<string>();
   for (let i = 0; i < RELATION_SEEDS; i++) {

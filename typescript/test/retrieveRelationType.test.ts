@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 
 import type { SelfGraph } from "../src/index.js";
 import { forEachStore, freshGraphs, type StoreSpec } from "./helpers.js";
@@ -130,6 +130,62 @@ function suite(spec: StoreSpec): void {
     expect(await seeds(g, "WORKS_AT", { as_of: "2020-06-01" })).toEqual(BOTH);
     expect(await seeds(g, "WORKS_AT", { as_of: "2019-06-01" })).toEqual([]);
     expect(await seeds(g, "WORKS_AT")).toEqual([]);
+  });
+
+  it.each([{ synonyms: ["payments"] }, { aliases: ["PAYMENTS"] }])(
+    "guards an entity from a schema term until its relation type is stored: %j",
+    async (unused) => {
+      const settles = { type: "SETTLES", from: { types: ["Person"] }, to: { types: ["Item"] }, ...unused };
+      const g = open({ schema: { relations: [settles] } });
+      for (const [name, kind] of [
+        ["Payment API", "Service"],
+        ["Ann", "Person"],
+        ["Boat", "Item"],
+      ] as const)
+        await g.entities.create(name, kind);
+      await g.relations.create("person:ann", "OWNS", "item:boat");
+      const query = "who owns payments";
+      const reads = [{}, { as_of: "2100-01-01" }];
+      for (const options of reads) expect(await seeds(g, query, options)).toEqual(["service:payment-api"]);
+      await g.relations.create("person:ann", "SETTLES", "item:boat");
+      for (const options of reads)
+        expect(await seeds(g, query, options)).toEqual(["service:payment-api", "person:ann", "item:boat"]);
+    },
+  );
+
+  it("does not let a relation type that ended stand in for one that holds", async () => {
+    const g = await link(open(), "HAS_OWNER", [
+      ["Bob", "Person"],
+      ["Globex", "Company"],
+    ]);
+    await g.relations.create("person:bob", "OWNER", "company:globex", { event_time: "2020-01-01" });
+    const ended = (await g.relations.list()).items.find((r) => r.type === "OWNER")!;
+    await g.relations.end(ended.id, { at: "2021-01-01" });
+    expect(await seeds(g, "owner", { as_of: "2020-06-01" })).toEqual(["person:bob", "company:globex"]);
+    expect(await seeds(g, "owner", { as_of: "2100-01-01" })).toEqual(BOTH);
+    expect(await seeds(g, "owner")).toEqual(BOTH);
+  });
+
+  it("lists the relation types of as_of reads once until a write", async () => {
+    const g = await link(open());
+    const spy = vi.spyOn(g.store, "matchEdges");
+    const scans = () =>
+      spy.mock.calls.filter(
+        ([, o = {}]) =>
+          o.from_label === "Entity" &&
+          o.to_label === "Entity" &&
+          !(o.type || o.from_id || o.to_id || o.from_in?.length || o.to_in?.length),
+      ).length;
+    const later = { as_of: "2100-01-01" };
+    expect(await seeds(g, "WORKS_AT", later)).toEqual(BOTH);
+    const first = scans();
+    expect(first).toBeGreaterThan(0);
+    expect(await seeds(g, "zebra crossing", later)).toEqual([]);
+    expect(await seeds(g, "LEADS", later)).toEqual([]);
+    expect(scans()).toBe(first);
+    spy.mockRestore();
+    await g.relations.create("person:ann", "LEADS", "company:acme");
+    expect(await seeds(g, "LEADS", later)).toEqual(BOTH);
   });
 }
 

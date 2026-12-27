@@ -2152,22 +2152,48 @@ def _queried_types(
     @param stems (set[str]): the query's stems.
     @param synonyms (bool): also match the schema's synonyms.
     @param partial (bool): when the query spells no type, take those whose name holds every query stem.
-    @return (tuple[list[str], set[str]]): the matching types, sorted, and the stems of the names that matched.
+    @return (tuple[list[str], set[str]]): the matching types, sorted, and the stems of the names that matched. A name
+        of a type with no stored relation gives neither.
     """
+    forms = {rtype: relation_type_forms(rtype, schema) for rtype in sorted(stored)}
+    held = {n for names in forms.values() for n in names}
     named: set[str] = set()
     words: set[str] = set()
     if synonyms:
         phrases, said = relation_phrases(schema, _phrase), [_phrase(query)]
         for form, terms in schema_forms(schema)["relation"].items():
             if spells(form, stems, _tokens) and _says(form, phrases, said):
-                named.update(*(relation_type_forms(term, schema) for term, _ in terms))
-                words |= _stems(_tokens(form))
-    forms = {rtype: relation_type_forms(rtype, schema) for rtype in sorted(stored)}
-    spelled = {n for names in forms.values() for n in names if spells(n, stems, _tokens)}
+                names = held.intersection(n for term, _ in terms for n in relation_type_forms(term, schema))
+                if names:
+                    named |= names
+                    words |= _stems(_tokens(form))
+    spelled = {n for n in held if spells(n, stems, _tokens)}
     found = [t for t, names in forms.items() if names & (named | spelled)]
     if found or not partial:
         return found, words.union(*(_stems(_tokens(n)) for n in spelled))
     return [t for t, names in forms.items() if any(stems <= _stems(_tokens(n)) for n in names)], stems
+
+
+async def _stored_relation_types(graph: SelfGraph, ns: str, asked: AsOf | None) -> set[str] | None:
+    """List the relation types a read may find, kept on the graph until the namespace's write token changes.
+
+    @param graph (SelfGraph): the open graph.
+    @param ns (str): the namespace to read.
+    @param asked (AsOf | None): the time the caller asked for, or None for a default read.
+    @return (set[str] | None): the current types, or with asked the types of every relation version, or None for a
+        namespace with no index.
+    """
+    if asked is None:
+        index = await _answer_index(graph, ns)
+        return None if index is None else set((await index[1]())["relation_types"])
+    if await _seed_index(graph, ns) is None:
+        return None
+    token = graph._seed_index[ns][0]
+    held = graph._relation_types.get(ns)
+    if held is None or held[0] != token:
+        held = token, await _ops.relation_types_ever(graph.store, ns)
+        graph._relation_types[ns] = held
+    return held[1]
 
 
 async def _relation_seeds(
@@ -2184,9 +2210,9 @@ async def _relation_seeds(
 ) -> list[tuple[Entity, float]]:
     """Seed the entities at both ends of the relations whose type the query names.
 
-    A store that reads seed candidates, and a current read of a namespace with no answer index, give no seeds, since
-    listing their relation types would read every relation. Nor does a query whose other words match a seed: `who owns
-    payments` asks about the payments entity, not about every OWNS relation.
+    A store that reads seed candidates and a namespace with no seed index give no seeds, since listing their relation
+    types would read every relation. Nor does a query whose other words match a seed: `who owns payments` asks about
+    the payments entity, not about every OWNS relation. A type with no relation at the time of the read is ignored.
 
     @param graph (SelfGraph): the open graph.
     @param ns (str): the namespace to read.
@@ -2204,25 +2230,25 @@ async def _relation_seeds(
     stems, room = _stems(tokens), min(_RELATION_SEEDS, k - len(scored))
     if not stems or room <= 0 or getattr(graph.store, "seed_candidates", None) is not None:
         return []
-    if asked is not None:
-        stored = {r.type for r in await scan_relations(graph.store, ns, asked)}
-    else:
-        index = await _answer_index(graph, ns)
-        if index is None:
+    stored = await _stored_relation_types(graph, ns, asked)
+    if stored is None:
+        return []
+    docs = [_entity_doc(entity) for entity, _ in scored]
+    read: dict[str, list[Relation]] = {}
+    while True:
+        live = [t for t in stored if read.get(t) != []]
+        types, words = _queried_types(live, graph.schema, query, stems, synonyms, not scored)
+        others = {t for t in tokens if stem(t) not in words}
+        if any(_matched(others, folded, _stems(doc)) for folded, doc in docs):
             return []
-        stored = set((await index[1]())["relation_types"])
-    types, words = _queried_types(stored, graph.schema, query, stems, synonyms, not scored)
-    others = {t for t in tokens if stem(t) not in words}
-    for entity, _ in scored:
-        folded, doc = _entity_doc(entity)
-        if _matched(others, folded, _stems(doc)):
-            return []
-    listed = [
-        await _ops.list_relations(
-            graph.store, ns, from_entity=None, type=rtype, to_entity=None, skip=0, limit=_RELATION_SEEDS, at=as_of
-        )
-        for rtype in types[:_RELATION_SEEDS]
-    ]
+        unread = [t for t in types[:_RELATION_SEEDS] if t not in read]
+        if not unread:
+            break
+        for rtype in unread:
+            read[rtype] = await _ops.list_relations(
+                graph.store, ns, from_entity=None, type=rtype, to_entity=None, skip=0, limit=_RELATION_SEEDS, at=as_of
+            )
+    listed = [read[t] for t in types[:_RELATION_SEEDS]]
     have = {e.id for e, _ in scored}
     turns = [rels[i] for i in range(_RELATION_SEEDS) for rels in listed if i < len(rels)]
     ids = dict.fromkeys(eid for rel in turns for eid in (rel.from_entity, rel.to_entity) if eid not in have)

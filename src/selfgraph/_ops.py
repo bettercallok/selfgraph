@@ -5886,6 +5886,17 @@ async def relations_as_of(
     return await with_known_sources(runner, ns, picked, as_of.known) if count_sources else picked
 
 
+async def relation_types_ever(runner: GraphPrimitives, ns: str) -> set[str]:
+    """Read the type of every relation version in the namespace, ended and scheduled ones included, decoding none.
+
+    @param runner (GraphPrimitives): graph runner.
+    @param ns (str): namespace.
+    @return (set[str]): the types.
+    """
+    fetch = partial(runner.match_edges, ns, from_label=L_ENTITY, to_label=L_ENTITY, order_by="id")
+    return {e["type"] async for edges in _pages(fetch) for e in edges if _is_relation_type(e["type"])}
+
+
 _Sourced = TypeVar("_Sourced", Entity, Relation)
 _Ranked = TypeVar("_Ranked")
 _LIVE_SLACK = 16

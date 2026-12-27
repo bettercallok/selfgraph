@@ -6282,6 +6282,18 @@ export async function relationsAsOf(
 }
 
 /**
+ * Read the type of every relation version in the namespace, ended and scheduled ones included, decoding none.
+ *
+ * @param runner (Runner): graph runner.
+ * @param ns (string): namespace.
+ * @return (Set<string>): the types.
+ */
+export async function relationTypesEver(runner: Runner, ns: string): Promise<Set<string>> {
+  const edges = await allEdges(runner, ns, { from_label: L_ENTITY, to_label: L_ENTITY }, PAGE);
+  return new Set(edges.map((e) => e.type).filter(isRelationType));
+}
+
+/**
  * Report whether a source version stood replaced as the graph knew it at a cutoff.
  *
  * @param version (Props | undefined): the stored source version, or undefined for hand-added evidence.

@@ -535,6 +535,7 @@ export class SelfGraph {
     } finally {
       this.graph.seedIndex.clear();
       this.graph.answerIndex.clear();
+      this.graph.relationTypes.clear();
       this.graph.schedule.clear();
       if (writes) await this.graph.write(async () => undefined);
     }

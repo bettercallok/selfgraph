@@ -6408,6 +6408,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.retrieval_rerank = await rerankTiers(graph);
   out.retrieval_plural_seeds = await pluralSeeds(graph);
   out.retrieval_weak_seeds = await weakSeeds(graph);
+  out.retrieval_unused_relation_terms = await unusedRelationTerms(graph);
   out.search = await searchHits(graph);
   const propertyOrder = new SelfGraph(graph.store, { namespace: `${graph.namespace}_property_order` });
   await propertyOrder.insert.facts({
@@ -7393,6 +7394,35 @@ async function weakSeeds(graph: SelfGraph): Promise<Record<string, unknown>> {
     for (const query of ["NEEDS", "what cites or lists a report"]) {
       const typed = await g.retrieve(query, { strategy });
       out[`${strategy} ${query}`] = [typed.seeds.map((s) => [s.id, s.score]), typed.context];
+    }
+  }
+  return out;
+}
+
+/**
+ * Retrieve now and as of a time by a schema term of a relation type before and after a relation of it is stored.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+ * @return (Promise<unknown[]>): the seed ids and scores and the context of each read.
+ */
+async function unusedRelationTerms(graph: SelfGraph): Promise<unknown[]> {
+  const settles = { type: "SETTLES", synonyms: ["payments"], from: { types: ["Person"] }, to: { types: ["Item"] } };
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_unused`, schema: { relations: [settles] } });
+  await g.insert.facts({
+    entities: [
+      { type: "Service", name: "Payment API" },
+      { type: "Person", name: "Ann" },
+      { type: "Item", name: "Boat" },
+    ],
+  });
+  const out: unknown[] = [];
+  for (const type of ["OWNS", "SETTLES"]) {
+    await g.relations.create("person:ann", type, "item:boat");
+    for (const query of ["who owns payments", "payments", "zebra"]) {
+      for (const as_of of [undefined, "2100-01-01"]) {
+        const result = await g.retrieve(query, { as_of });
+        out.push([result.seeds.map((s) => [s.id, s.score]), result.context]);
+      }
     }
   }
   return out;

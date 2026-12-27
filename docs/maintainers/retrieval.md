@@ -40,9 +40,10 @@ See the [retrieval reference](../retrieval.md#how-it-works) for API behavior.
    it names then seed both ends of their relations, one relation of each type in
    turn by id, up to 10 entities and `k` in all. A type is named when the query
    holds every word of it or of an alias (or, from the `synonyms` tier, of a
-   synonym). With no other seed, a type whose name holds every query word counts
-   too, so `owner` finds `HAS_BILLING_OWNER`. Beside other seeds they are weak
-   and break no ties in the context.
+   synonym) and the graph stores a relation of it. With no other seed, a type
+   whose name holds every query word counts too, so `owner` finds
+   `HAS_BILLING_OWNER`. Beside other seeds they are weak and break no ties in the
+   context.
 2. **Traverse.** Current relations are walked in BFS or DFS order up to `depth`
    hops. This collects up to `max_nodes` entities and the relations among them.
    An entity's relations whose type shares a stem with a query word are
@@ -125,5 +126,7 @@ linearly with the stored text.
 - Any query word of three or more letters that is a substring of a name seeds it:
   `Dan works` seeds `Carol Danvers`.
 - Relation types do not seed when other matches already fill `k`, on a store with
-  `seed_candidates`, or, except `as_of` a time, in a namespace with no seed index,
-  where listing the types would read every relation.
+  `seed_candidates`, or in a namespace with no seed index, where listing the types
+  would read every relation. Elsewhere the types are listed once and kept until the
+  next write. An `as_of` read lists those of every relation version, then drops each
+  type the query names that has no relation at that time.

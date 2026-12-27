@@ -452,6 +452,7 @@ class SelfGraph:
         self._embeddings = EmbeddingCache()
         self._seed_index: dict[str, tuple[str | None, list | None]] = {}
         self._answer_index: dict[str, tuple[str | None, tuple]] = {}
+        self._relation_types: dict[str, tuple[str | None, set[str]]] = {}
         self._schedule: dict[str, tuple[tuple[str, str], dict | None]] = {}
         preset = tiers.PRESETS[level]
         if extraction is not None:
@@ -845,6 +846,7 @@ class SelfGraph:
         finally:
             self._seed_index.clear()
             self._answer_index.clear()
+            self._relation_types.clear()
             self._schedule.clear()
             if writes:
                 await self._in_tx(_wrote_raw)
@@ -1601,6 +1603,7 @@ class SelfGraph:
             finally:
                 self._seed_index.clear()
                 self._answer_index.clear()
+                self._relation_types.clear()
                 self._schedule.clear()
 
     async def _write(self, op: Callable[..., Awaitable[_T]], *args: object, **kwargs: object) -> _T:

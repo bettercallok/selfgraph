@@ -112,3 +112,48 @@ def test_relation_type_seeds_follow_as_of():
     assert seeds(g, "WORKS_AT", as_of=before) == []
     assert seeds(g, "WORKS_AT", as_of=between) == ["person:ann", "company:acme"]
     assert seeds(g, "WORKS_AT") == ["person:ann", "company:globex"]
+
+
+@pytest.mark.parametrize("unused", [{"synonyms": ["payments"]}, {"aliases": ["PAYMENTS"]}])
+def test_a_schema_term_guards_an_entity_until_its_relation_type_is_stored(unused):
+    settles = {"type": "SETTLES", "from": {"types": ["Person"]}, "to": {"types": ["Item"]}, **unused}
+    g = fresh_graph("by-type-unused", schema={"relations": [settles]})
+    for name, kind in (("Payment API", "Service"), ("Ann", "Person"), ("Boat", "Item")):
+        run(g.entities.create(name, kind))
+    run(g.relations.create("person:ann", "OWNS", "item:boat"))
+    query = "who owns payments"
+    for options in ({}, {"as_of": "2100-01-01"}):
+        assert seeds(g, query, **options) == ["service:payment-api"]
+    run(g.relations.create("person:ann", "SETTLES", "item:boat"))
+    for options in ({}, {"as_of": "2100-01-01"}):
+        assert seeds(g, query, **options) == ["service:payment-api", "person:ann", "item:boat"]
+
+
+def test_a_relation_type_that_ended_does_not_stand_in_for_one_that_holds():
+    g = linked("by-type-ended", "HAS_OWNER", others=[("Bob", "Person"), ("Globex", "Company")])
+    run(g.relations.create("person:bob", "OWNER", "company:globex", event_time="2020-01-01"))
+    [ended] = [r for r in run(g.relations.list()).items if r.type == "OWNER"]
+    run(g.relations.end(ended.id, at="2021-01-01"))
+    assert seeds(g, "owner", as_of="2020-06-01") == ["person:bob", "company:globex"]
+    assert seeds(g, "owner", as_of="2100-01-01") == seeds(g, "owner") == ["person:ann", "company:acme"]
+
+
+def test_as_of_reads_list_the_relation_types_once_until_a_write(monkeypatch):
+    g = linked("by-type-once")
+    match, scans = g.store.match_edges, []
+
+    async def record(*args, **kwargs):
+        ends = (kwargs.get(key) for key in ("type", "from_id", "to_id", "from_in", "to_in"))
+        if kwargs.get("from_label") == kwargs.get("to_label") == "Entity" and not any(ends):
+            scans.append(kwargs)
+        return await match(*args, **kwargs)
+
+    monkeypatch.setattr(g.store, "match_edges", record)
+    later = {"as_of": "2100-01-01"}
+    assert seeds(g, "WORKS_AT", **later) == ["person:ann", "company:acme"]
+    first = len(scans)
+    assert first
+    assert seeds(g, "zebra crossing", **later) == seeds(g, "LEADS", **later) == []
+    assert len(scans) == first
+    run(g.relations.create("person:ann", "LEADS", "company:acme"))
+    assert seeds(g, "LEADS", **later) == ["person:ann", "company:acme"]
