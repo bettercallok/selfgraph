@@ -753,8 +753,9 @@ export class SelfGraph {
         ...base,
         reachable: scans,
         error: exc.message,
+        error_code: exc.code,
         has_schema: hasSchema,
-        counts: {},
+        counts: null,
         lint: indexes,
       };
     }
@@ -763,6 +764,7 @@ export class SelfGraph {
       ...base,
       reachable: true,
       error: null,
+      error_code: null,
       has_schema: hasSchema,
       counts,
       lint: [...lint, ...indexes, ...similar],

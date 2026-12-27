@@ -316,6 +316,7 @@ class _RetrieveOptions(TypedDict, total=False):
     rerank: tiers.RerankTier | None
     diversity: float
     context_format: ContextFormat | ContextRenderer
+    explain: bool
 
 
 class SelfGraph:
@@ -920,6 +921,7 @@ class SelfGraph:
         rerank: tiers.RerankTier | None = None,
         diversity: float = 0.0,
         context_format: ContextFormat | ContextRenderer = "prompt",
+        explain: bool = False,
         **options: Unpack[_NoOptions],
     ) -> RetrievalResult:
         """Retrieve graph context for a query via keyword seeds, or from given entities, and bounded traversal.
@@ -956,6 +958,8 @@ class SelfGraph:
             diversity: how far to move a context record that repeats the words of a higher one down before the
                 budget, from 0 for not at all to 1 for word overlap alone.
             context_format: a named or caller-supplied renderer.
+            explain: give each seed the parts of its score in parts: words (BM25), substring, phrase, and
+                embedding.
 
         Returns:
             the seeds, the collected subgraph, the assembled context, and the hubs reached.
@@ -982,6 +986,7 @@ class SelfGraph:
                 "rerank",
                 "diversity",
                 "context_format",
+                "explain",
             ],
         )
         if query is None and entity_ids is None:
@@ -1009,6 +1014,7 @@ class SelfGraph:
         max_nodes = int(max_nodes)
         budget_tokens = int(budget_tokens)
         _ops._require_bool("skip_hubs", skip_hubs)
+        _ops._require_bool("explain", explain)
         _require_unit("diversity", diversity, finite=True, field="diversity")
         first = first_number(numbered)
         validate_context_format(context_format)
@@ -1029,6 +1035,7 @@ class SelfGraph:
             rerank=rerank_tier,
             diversity=diversity,
             context_format=context_format,
+            explain=explain,
         )
 
     @counted("check_citations")
@@ -1063,6 +1070,7 @@ class SelfGraph:
         valid_from: date | str | None = None,
         valid_to: date | str | None = None,
         valid_mode: Literal["overlaps", "starts"] = "overlaps",
+        explain: bool = False,
         **options: Unpack[_NoOptions],
     ) -> SearchResult:
         """Rank the entities and source passages that match a query, without walking the graph or building context.
@@ -1081,6 +1089,8 @@ class SelfGraph:
             valid_from: read the graph over a range of event time from here, as retrieve does.
             valid_to: the exclusive end of that range.
             valid_mode: "overlaps" or "starts", as retrieve takes it.
+            explain: give each hit the parts of its score in parts: words (BM25), substring, phrase, embedding,
+                and rerank.
 
         Returns:
             the hits as {kind, id, score, matched, entity or passage}, best first, ties by id, and
@@ -1089,7 +1099,19 @@ class SelfGraph:
         check_options(
             "search",
             options,
-            ["types", "kinds", "k", "seeds", "rerank", "as_of", "known_at", "valid_from", "valid_to", "valid_mode"],
+            [
+                "types",
+                "kinds",
+                "k",
+                "seeds",
+                "rerank",
+                "as_of",
+                "known_at",
+                "valid_from",
+                "valid_to",
+                "valid_mode",
+                "explain",
+            ],
         )
         if not isinstance(query, str):
             raise ValidationError(f"query must be a string, got {type_name(query)}")
@@ -1106,6 +1128,7 @@ class SelfGraph:
         _ops._require_int("k", k)
         if k < 1:
             raise ValidationError(f"k must be >= 1, got {k}", field="k")
+        _ops._require_bool("explain", explain)
         seed_tier = self._seeds if seeds is None else self._seed_tier(seeds)
         rerank_tier = self._rerank if rerank is None else self._rerank_tier(rerank)
         at = await self._read_at(as_of, known_at, valid_from, valid_to, valid_mode)
@@ -1118,6 +1141,7 @@ class SelfGraph:
             seeds=seed_tier,
             rerank=rerank_tier,
             as_of=at,
+            explain=explain,
         )
 
     @_store_call
@@ -1363,7 +1387,7 @@ class SelfGraph:
             similar = [] if counts["entities"] else await namespace_lint(reader, self.namespace)
         except StoreError as exc:
             scans = exc.code == "unsupported_read"
-            return Readiness(ready=scans, reachable=scans, error=str(exc), lint=indexes, **fields)
+            return Readiness(ready=scans, reachable=scans, error=str(exc), error_code=exc.code, lint=indexes, **fields)
         lint = [*issues, *indexes, *similar]
         return Readiness(ready=counts["entities"] > 0, reachable=True, counts=counts, lint=lint, **fields)
 
@@ -1711,7 +1735,7 @@ class SelfGraph:
         chunking: Chunking = "tokens",
         sizes: tuple[int, int] | None = None,
     ) -> Extractor:
-        """Choose the extractor for one insert: custom, then LLM when the extraction tier is llm, then the fallback.
+        """Choose the extractor for one insert: custom, then the one of the extraction tier, then the fallback.
 
         @param call_instructions (ExtractionInstructions | None): per-call extraction instructions.
         @param call_prompts (ExtractionPrompts | None): per-call prompt overrides.
@@ -1724,8 +1748,10 @@ class SelfGraph:
         if self._extractor is not None:
             return self._extractor
         if self._extraction != "llm":
-            from .extraction.basic import NERExtractor
+            from .extraction.basic import NERExtractor, NoExtractor
 
+            if self._extraction == "off":
+                return NoExtractor()
             return NERExtractor(engine=self._extraction or "spacy", logged=self._extraction_logged)
         return LLMExtractor(
             self._llm,
@@ -1989,6 +2015,7 @@ class SelfGraph:
                 created_at=created_at,
                 warnings=found,
                 returned=returned,
+                source_id=source_id,
             )
             preferences = await revise_restated(tx, ns, source_id, preferences, created_at)
 
