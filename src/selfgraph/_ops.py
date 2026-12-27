@@ -7178,6 +7178,14 @@ async def source_targets(runner: GraphPrimitives, ns: str, source_id: str, only:
     return {row["target_id"] for row in rows if row.get("source_version") == only} - others
 
 
+def relation_ids(relations: Iterable[RelationInput]) -> set[str]:
+    """The ids some relations are stored under. @param relations (Iterable[RelationInput]): the relations, resolved.
+
+    @return (set[str]): the ids.
+    """
+    return {r.id or _ids.relation_id(r.from_entity, r.type, r.to_entity) for r in relations}
+
+
 async def returned_targets(
     runner: GraphPrimitives, ns: str, source_id: str | None, prior: Collection[str], facts: Extraction
 ) -> set[str]:
@@ -7192,10 +7200,35 @@ async def returned_targets(
     """
     if not source_id:
         return set()
-    stated = {r.id or _ids.relation_id(r.from_entity, r.type, r.to_entity) for r in facts.relations}
+    stated = relation_ids(facts.relations)
     stated |= {p.id or _ids.preference_id(p.subject_entity, p.stance, p.key, p.value_entity) for p in facts.preferences}
     rows = await _nodes_where(runner, ns, L_EVIDENCE, "target_id", sorted(stated.difference(prior)))
     return {row["target_id"] for row in rows if row["source_id"] == source_id}
+
+
+async def first_statement(
+    runner: GraphPrimitives, ns: str, source_id: str | None, facts: Extraction, warnings: Sequence[InsertWarning]
+) -> bool:
+    """Report whether a source with no stored evidence was never recorded, and states only entities and relations.
+
+    Such a source has no version to replace and no fact that comes back, and nothing its insert reads after its first
+    write depends on that write, so a store that can hold the writes commits them together.
+
+    @param runner (GraphPrimitives): graph runner.
+    @param ns (str): namespace.
+    @param source_id (str | None): the source, or None for none.
+    @param facts (Extraction): the facts the source states.
+    @param warnings (Sequence[InsertWarning]): what extraction reported; an incomplete source is not first stated.
+    @return (bool): True for a source this insert writes for the first time.
+    """
+    if source_id is None or warnings or facts.preferences or facts.decisions:
+        return False
+    if await runner.node_exists(ns, L_SOURCE, _ids.source_node_id(source_id)):
+        return False
+    hold = getattr(runner, "hold_writes", None)
+    if hold is not None:
+        hold()
+    return True
 
 
 async def _version_nodes(runner: GraphPrimitives, ns: str, source_id: str) -> list[dict]:

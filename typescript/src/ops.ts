@@ -7679,6 +7679,31 @@ export async function returnedTargets(
 }
 
 /**
+ * Report whether a source with no stored evidence was never recorded, and states only entities and relations.
+ *
+ * Such a source has no version to replace and no fact that comes back, and nothing its insert reads after its first write depends on that write, so a store that can hold the writes commits them together.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param sourceId (string | null): the source, or null for none.
+ * @param facts (ParsedExtraction): the facts the source states.
+ * @param warnings (readonly InsertWarning[]): what extraction reported; an incomplete source is not first stated.
+ * @return (Promise<boolean>): true for a source this insert writes for the first time.
+ */
+export async function firstStatement(
+  runner: Runner,
+  ns: string,
+  sourceId: string | null,
+  facts: ParsedExtraction,
+  warnings: readonly InsertWarning[],
+): Promise<boolean> {
+  if (sourceId === null || warnings.length || facts.preferences.length || facts.decisions.length) return false;
+  if (await runner.nodeExists(ns, L_SOURCE, ids.sourceNodeId(sourceId))) return false;
+  runner.holdWrites?.();
+  return true;
+}
+
+/**
  * List the linked versions of a source that no other version replaced, oldest first.
  *
  * @param runner (Runner): the graph runner.

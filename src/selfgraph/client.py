@@ -2178,7 +2178,9 @@ class SelfGraph:
             await _ops.require_preference_identities(tx, ns, resolved.preferences)
             replaced = source_id if replace_source else None
             prior = await _ops.source_targets(tx, ns, replaced) if replaced else set()
-            returned = await _ops.returned_targets(tx, ns, replaced, prior, resolved)
+            plain = restated and fingerprint is None and not (judged or caps or (resolution and resolution.changed))
+            fresh = plain and not prior and await _ops.first_statement(tx, ns, replaced, resolved, warnings)
+            returned = set() if fresh else await _ops.returned_targets(tx, ns, replaced, prior, resolved)
             judgment = None
             if judged and self._judge_llm is not None:
                 planned = await _ops.upsert_relations(
@@ -2206,7 +2208,7 @@ class SelfGraph:
             )
             source_version: str | None = None
             base_evidence = []
-            had = await _ops.current_versions(tx, ns, source_id) if source_id is not None else []
+            had = [] if fresh or source_id is None else await _ops.current_versions(tx, ns, source_id)
             before = version = None
             if source_id is not None:
                 version = await insert_version(tx, ns, source_id, parsed_text, sizes, facts, replace_source)
@@ -2358,7 +2360,7 @@ class SelfGraph:
             if (replace_source or completes) and source_id is not None and source_version is not None:
                 if not replace_source:
                     prior = await _ops.source_targets(tx, ns, source_id, only=source_version)
-                produced = {r.id for r in relations}
+                produced = _ops.relation_ids(resolved.relations)
                 at = aware(default_event_time or created_at)
                 stale = prior - produced - stated
                 if stale and not replace_source and self._adds_only:
@@ -2372,7 +2374,7 @@ class SelfGraph:
                 kept = await _ops.keep_held(tx, ns, source_id, source_version, kept, stale, base_evidence, created_at)
                 retired, notes, marks = (
                     ([], [], [])
-                    if withheld or (incomplete and held is None)
+                    if fresh or withheld or (incomplete and held is None)
                     else await _ops.replace_source(
                         tx,
                         ns,

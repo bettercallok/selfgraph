@@ -48,6 +48,7 @@ import type { Extractor, GraphPrimitives, LLMClient, Props } from "./protocols.j
 import { appliedFields, checkQuotes, insertVersion, linkVersion, recordSource, versionFields } from "./provenance.js";
 import { type Redact, type Redactor, redactedWarning, redactor } from "./redact.js";
 import {
+  changedFacts,
   type EntityResolver,
   foldBridges,
   mergeBridges,
@@ -602,6 +603,7 @@ async function finishSourceReplacement(
     held_titles: ReadonlySet<string> | undefined;
     held_facts: readonly HeldFact[];
     restates: boolean;
+    fresh: boolean;
     was_current: boolean;
     conflicts: string;
     completes: boolean;
@@ -622,7 +624,7 @@ async function finishSourceReplacement(
   const { source_id, source_version, base_evidence, created_at } = args;
   const kept = await ops.keepHeld(tx, ns, source_id, source_version, held, new Set(stale), base_evidence, created_at);
   const [retired, notes, marks] =
-    withheld || (args.incomplete && args.held === null)
+    args.fresh || withheld || (args.incomplete && args.held === null)
       ? [[], [], []]
       : await ops.replaceSource(
           tx,
@@ -660,6 +662,35 @@ async function finishSourceReplacement(
     notes,
     withheld,
   ];
+}
+
+/**
+ * Read what an insert has to know about the source it replaces: whether the graph never held it, so there is nothing to replace, and which facts it states again after dropping them.
+ *
+ * @param tx (GraphPrimitives): the active write runner.
+ * @param ns (string): the namespace.
+ * @param source (Provenance): the source and provenance fields.
+ * @param facts (ParsedExtraction): the resolved facts.
+ * @param resolution (Resolution | null): the resolution the insert planned.
+ * @param prior (ReadonlySet<string>): the ids the source's current versions support.
+ * @param check ({ judged: boolean; caps: ReadonlyMap<string, unknown> }): the contradiction check, which reads what the insert writes.
+ * @return (Promise<[boolean, Set<string>]>): true for a source first stated by this insert, and what ops.returnedTargets lists.
+ */
+async function sourceState(
+  tx: GraphPrimitives,
+  ns: string,
+  source: Provenance,
+  facts: ParsedExtraction,
+  resolution: Resolution | null,
+  prior: ReadonlySet<string>,
+  check: { judged: boolean; caps: ReadonlyMap<string, unknown> },
+): Promise<[boolean, Set<string>]> {
+  const replaced = source.replace_source ? source.source_id : null;
+  const plain = source.restated && source.fingerprint == null && !check.judged && !check.caps.size && !prior.size;
+  if (plain && !(resolution && changedFacts(resolution))) {
+    if (await ops.firstStatement(tx, ns, replaced, facts, source.warnings)) return [true, new Set()];
+  }
+  return [false, await ops.returnedTargets(tx, ns, replaced, prior, facts)];
 }
 
 export class Insert {
@@ -827,7 +858,7 @@ export class Insert {
       await ops.requirePreferenceIdentities(tx, ns, resolved.preferences);
       const replaced = source.replace_source ? source.source_id : null;
       const prior = replaced === null ? new Set<string>() : await ops.sourceTargets(tx, ns, replaced);
-      const returned = await ops.returnedTargets(tx, ns, replaced, prior, resolved);
+      const [fresh, returned] = await sourceState(tx, ns, source, resolved, resolution, prior, { judged, caps });
       let judgment: ((at: Date) => Promise<InsertWarning[]>) | null = null;
       if (judged && llm !== null) {
         const planned = await ops.upsertRelations(
@@ -993,6 +1024,7 @@ export class Insert {
           held_titles: source.held_titles,
           held_facts: source.held_facts ?? [],
           restates: restates || completes,
+          fresh,
           was_current: had.includes(sourceVersion),
           conflicts,
           caps,
