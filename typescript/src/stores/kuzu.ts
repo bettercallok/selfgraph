@@ -23,6 +23,7 @@ import {
 import { activeStores } from "../internal/execution.js";
 import { realTarget } from "../internal/filePath.js";
 import { Lazy } from "../internal/lazy.js";
+import { log } from "../internal/log.js";
 import { isMissing, loadOptional, packageRequire } from "../internal/optional.js";
 import { comparePy, pyJsonDumps, pyRepr, pyStr } from "../internal/py.js";
 import { L_ENTITY, L_WRITE_GENERATION } from "../labels.js";
@@ -77,6 +78,8 @@ const MOVE_TOKENS =
   "ON CREATE SET w.id = n.id, w.ns = n.ns, w.label = n.label SET w.token = gen_random_uuid() DELETE n";
 const TOKEN_DOC = `concat('{"id": "', n.id, '", "token": "', regexp_replace(CAST(n.token AS STRING), '-', '', 'g'), '"}')`;
 const SEEK_BATCH = 256;
+/** The most held bytes before a write group commits what it has, and the most rows per held statement. */
+export const HELD = { bytes: 64 * 1024 ** 2, rows: 4096 };
 
 interface KuzuQueryResult {
   getAll(): Promise<Array<Record<string, unknown>>>;
@@ -184,7 +187,56 @@ export interface EnginePackage {
 }
 
 /** The queued writes of one write group, and whether the group ended while a promise it started still runs. */
-type Writes = Array<readonly [string, Record<string, unknown>]> & { ended?: boolean };
+type Row = Record<string, unknown>;
+
+class Writes extends Array<readonly [string, Record<string, unknown>]> {
+  ended = false;
+  held = false;
+  nested = 0;
+  size = 0;
+  readonly edges = new Set<string>();
+  readonly absent = new Set<string>();
+}
+
+/**
+ * Join the held statements that differ only in their rows or labels, since every edge statement scans the node table once for its endpoints. Rows with a null is_current stay apart, so every statement binds one type per column.
+ *
+ * Nodes go first and merged edges last, so an edge finds its endpoints and a merge finds an edge created before it.
+ *
+ * @param writes (Writes): the statements and their parameters, in order.
+ * @return (Array<[string, Record<string, unknown>]>): fewer statements that leave the same graph.
+ */
+function grouped(writes: Writes): Array<[string, Record<string, unknown>]> {
+  const groups = new Map<string, [string, Row, Row[]]>();
+  for (const [given, { rows: list, ...shared }] of writes) {
+    let query = given;
+    let rows = list as Row[];
+    if (query.startsWith(EDGE_ROWS)) {
+      const { fl, tl } = shared;
+      delete shared.fl;
+      delete shared.tl;
+      query = query.replace("$fl", "row.fl").replace("$tl", "row.tl");
+      rows = rows.map((row) => ({ ...row, fl, tl }));
+    } else if (query === UPSERT_NODES) {
+      const { label } = shared;
+      delete shared.label;
+      query = query.replace("$label", "row.label");
+      rows = rows.map((row) => ({ ...row, label }));
+    }
+    const key = JSON.stringify([query, shared, rows[0]?.isc == null]);
+    const group = groups.get(key) ?? [query, shared, []];
+    for (const row of rows) group[2].push(row);
+    groups.set(key, group);
+  }
+  const joined: Array<[number, string, Row]> = [];
+  for (const [query, shared, all] of groups.values()) {
+    const node = "pk" in all[0]!;
+    const rank = node ? 0 : query.includes(MERGE_EDGES) ? 2 : 1;
+    const rows = node ? [...new Map(all.map((row) => [row.pk, row])).values()] : all;
+    for (const batch of batches(rows, HELD.rows)) joined.push([rank, query, { ...shared, rows: batch }]);
+  }
+  return joined.sort((a, b) => a[0] - b[0]).map(([, query, params]) => [query, params]);
+}
 
 class Saver {
   readonly writing = new Set<object>();
@@ -1017,10 +1069,20 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
     raw = false,
     limits: CypherLimits = {},
   ): Promise<CypherResult> {
+    return this.statement(() => this.exec(query, params, raw, limits));
+  }
+
+  /**
+   * Run engine work in the path's statement queue, turning what it throws into a StoreError.
+   *
+   * @param work (() => Promise<T>): the work.
+   * @return (Promise<T>): its result.
+   */
+  private async statement<T>(work: () => Promise<T>): Promise<T> {
     this.requireOpen();
     HOLDS.get(this.cacheKey)?.check();
     try {
-      const result = await this.onPath(() => this.exec(query, params, raw, limits));
+      const result = await this.onPath(work);
       HOLDS.get(this.cacheKey)?.check();
       return result;
     } catch (exc) {
@@ -1039,14 +1101,24 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
   /** Coalesce adjacent writes while retaining read barriers and write serialization. */
   override async transaction<T>(fn: (tx: GraphPrimitives) => Promise<T>): Promise<T> {
     return super.transaction(async () => {
-      if (this.pendingWrites.getStore()) return fn(this);
-      const writes: Writes = [];
-      return this.pendingWrites.run(writes, async () => {
+      const outer = this.pendingWrites.getStore();
+      if (outer) {
+        outer.nested++;
         try {
           return await fn(this);
         } finally {
+          outer.nested--;
+        }
+      }
+      const writes = new Writes();
+      return this.pendingWrites.run(writes, async () => {
+        try {
+          const out = await fn(this);
+          await this.commitHeld(writes);
+          return out;
+        } finally {
           try {
-            await this.flushWrites();
+            if (!writes.held) await this.flushWrites();
           } finally {
             writes.ended = true;
             SAVERS.get(this.cacheKey)?.writing.delete(writes);
@@ -1056,11 +1128,58 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
     });
   }
 
+  /**
+   * Keep the writes of the running write group until it ends, then commit them as one Kuzu transaction, so the file holds all of them or none.
+   *
+   * Reads in the group see the graph as it was before the held writes, so only a write that reads nothing it wrote may ask for this. A group that fails writes nothing. Writes past HELD.bytes are committed as the group goes, to bound its memory. A group inside another one, which may read what this one writes, holds nothing.
+   */
+  holdWrites(): void {
+    const writes = this.pendingWrites.getStore();
+    if (writes && !writes.nested && !writes.length) writes.held = true;
+  }
+
+  /**
+   * Commit the held writes of a write group as one Kuzu transaction, or as part of the one a raw statement left open.
+   *
+   * @param writes (Writes): the group's writes.
+   */
+  private async commitHeld(writes: Writes): Promise<void> {
+    if (!writes.held || !writes.length) return;
+    const held = grouped(writes);
+    await this.statement(async () => {
+      const conn = await this.ready();
+      this.statements += held.length - 1;
+      const run = async (query: string, params?: Row): Promise<void> => {
+        const res = params ? await conn.execute(await conn.prepare(query), params) : await conn.query(query);
+        for (const r of Array.isArray(res) ? res : [res]) r.close?.();
+      };
+      const own = !(this.raw && (await this.inTransaction(conn)));
+      if (own) await run("BEGIN TRANSACTION");
+      try {
+        for (const [query, params] of held) await run(query, params);
+        if (own) await run("COMMIT");
+      } catch (exc) {
+        if (own) {
+          try {
+            await run("ROLLBACK");
+          } catch (ended) {
+            log(`kuzu had already ended a failed transaction: ${errorMessage(ended)}`, "info");
+          }
+        }
+        throw exc;
+      }
+    });
+    writes.length = 0;
+    writes.size = 0;
+  }
+
   /** Drain the current write group as ordered clauses separated by aggregate barriers. */
   private async flushWrites(): Promise<void> {
     const pending = this.pendingWrites.getStore();
-    if (!pending?.length) return;
-    const writes = pending.splice(0);
+    if (!pending?.length || pending.held) return;
+    const writes = Array.from(pending);
+    pending.length = 0;
+    pending.size = 0;
     const params: Record<string, unknown> = {};
     const parts = writes.map(([query, values], i) => {
       for (const [key, value] of Object.entries(values)) params[`w${i}_${key}`] = value;
@@ -1075,11 +1194,12 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
     if (pending && !raw && WRITES.has(query)) {
       this.requireOpen();
       pending.push([query, params ?? {}]);
-      if (
-        pending.length >= 16 ||
-        pending.reduce((size, [, values]) => size + Buffer.byteLength(jv(values), "utf8"), 0) >= 65536
-      ) {
-        await this.flushWrites();
+      pending.size += Buffer.byteLength(jv(params ?? {}), "utf8");
+      if (pending.held) {
+        if (pending.size >= HELD.bytes) await this.commitHeld(pending);
+      } else {
+        pending.absent.clear();
+        if (pending.length >= 16 || pending.size >= 65536) await this.flushWrites();
       }
       return { columns: [], rows: [], counters: {}, warnings: [] };
     }
@@ -1320,6 +1440,19 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
   }
 
   /**
+   * Merge the nodes of several types, in one call when the writes are held, which needs no small atomic groups.
+   *
+   * @param ns (string): namespace.
+   * @param label (string): the node label.
+   * @param byType (ReadonlyMap<string, readonly NodeRow[]>): [node id, properties] pairs by type.
+   */
+  async upsertTypedNodes(ns: string, label: string, byType: ReadonlyMap<string, readonly NodeRow[]>): Promise<void> {
+    for (const type of byType.keys()) quoteLabel(type);
+    const held = this.pendingWrites.getStore()?.held;
+    for (const rows of held ? [[...byType.values()].flat()] : byType.values()) await this.upsertNodes(ns, label, rows);
+  }
+
+  /**
    * Merge many nodes by id, a batch per statement, since each Kuzu statement commits on its own.
    *
    * @param ns (string): namespace.
@@ -1340,7 +1473,7 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
       await this._run(MERGE_TOKENS, { rows: tokens, ns, label });
       return;
     }
-    if (await this.upsertBoundedEntities(ns, label, rows)) return;
+    if (!this.pendingWrites.getStore()?.held && (await this.upsertBoundedEntities(ns, label, rows))) return;
     if (label === L_ENTITY) await this.mergeKeys(ns, rows);
     for (const [, batch] of writeBatches(
       rows.map(([id, props]) => [null, { pk: pk(ns, id), id, doc: jv(props) }] as const),
@@ -1386,7 +1519,7 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
     rows: readonly EdgeWrite[],
   ): Promise<void> {
     for (const [, , , props] of rows) requireKeys(props);
-    const keyed = rows.map(([type, fromId, toId, props]) => {
+    const edges = rows.map(([type, fromId, toId, props]) => {
       const row = {
         f: pk(ns, fromId),
         t: pk(ns, toId),
@@ -1397,25 +1530,49 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
         rev: props.revision ?? null,
         doc: jv(props),
       };
-      return [[row.sid === null, row.rev === null, row.isc === null], row] as const;
+      return row;
     });
-    for (const [[noSid, noRev], batch] of writeBatches(keyed)) {
-      const write = (noSid || noRev ? CREATE_EDGES : MERGE_EDGES) + (noSid ? "" : MERGE_EDGE_KEY);
+    const fresh = await this.unstoredEdges(edges.flatMap((row) => (row.k === null ? [] : [row.k])));
+    const keyed = edges.map(
+      (row) => [[row.sid === null, row.rev === null, row.isc === null, fresh.has(row.k ?? "")], row] as const,
+    );
+    for (const [[noSid, noRev, , isNew], batch] of writeBatches(keyed)) {
+      const write = (noSid || noRev || isNew ? CREATE_EDGES : MERGE_EDGES) + (noSid ? "" : MERGE_EDGE_KEY);
       await this._run(EDGE_ROWS + write, { rows: batch, ns, fl: fromLabel, tl: toLabel });
     }
   }
 
   /**
-   * Find which edge keys are stored.
+   * Find the edges of a held write that no stored or held edge shares its key with, which need no merge.
+   *
+   * @param keys (readonly string[]): the edge keys about to be written.
+   * @return (Promise<Set<string>>): the keys written once here and nowhere before, or none outside a held write.
+   */
+  private async unstoredEdges(keys: readonly string[]): Promise<Set<string>> {
+    const writes = this.pendingWrites.getStore();
+    const fresh = new Set<string>();
+    if (!writes?.held) return fresh;
+    const twice = new Set<string>();
+    for (const key of keys) (fresh.has(key) || writes.edges.has(key) ? twice : fresh).add(key);
+    for (const key of keys) writes.edges.add(key);
+    for (const key of [...twice, ...(await this.storedEdgeKeys([...fresh]))]) fresh.delete(key);
+    return fresh;
+  }
+
+  /**
+   * Find which edge keys are stored, asking once per write group about a key no edge has.
    *
    * @param keys (readonly string[]): the edge keys.
    * @return (Promise<Set<string>>): the stored ones.
    */
   private async storedEdgeKeys(keys: readonly string[]): Promise<Set<string>> {
+    const absent = this.pendingWrites.getStore()?.absent ?? new Set<string>();
+    const unknown = keys.filter((key) => !absent.has(key));
     const found = new Set<string>();
-    for (const batch of batches(keys, SEEK_BATCH)) {
+    for (const batch of batches(unknown, SEEK_BATCH)) {
       for (const row of (await this._run(STORED_EDGE_KEYS, { pks: batch })).rows) found.add(row.pk as string);
     }
+    for (const key of unknown) if (!found.has(key)) absent.add(key);
     return found;
   }
 
