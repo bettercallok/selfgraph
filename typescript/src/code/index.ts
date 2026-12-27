@@ -1,6 +1,6 @@
 import type { GraphAccess } from "../access.js";
 import { ValidationError } from "../errors.js";
-import { canonicalEntityId, contentHash, sourceNodeId, sourceVersionId } from "../ids.js";
+import { canonicalEntityId, contentHash, sourceNodeId, sourceVersionId, textDigest } from "../ids.js";
 import type { Insert } from "../insert.js";
 import { comparePy, pyRepr, utf8 } from "../internal/py.js";
 import { countMethods } from "../internal/telemetry.js";
@@ -707,7 +707,7 @@ export class Code {
     for (const [model, fact] of facts) {
       const source = model.source;
       const path = source.source_id;
-      const version = sourceVersionId(path, contentHash(utf8(source.text)));
+      const version = sourceVersionId(path, textDigest(source.text));
       const current = versions.get(path) ?? [];
       const counts = { entities: fact.entities.length, relations: fact.relations.length };
       const props = stored.get(model.id);
