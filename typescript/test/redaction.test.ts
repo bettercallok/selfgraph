@@ -86,6 +86,8 @@ it("masks a secret after long text in linear time", () => {
     "&sig=%",
     "secret_",
     '"auth":"aaaa',
+    '"auth"\n:\n"a',
+    "?sig=a",
     "Authorization: Token a",
   ]) {
     for (const text of [part.repeat(40_000 / part.length), `${part}${"a".repeat(40_000)}!`]) {

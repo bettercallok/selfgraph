@@ -45,7 +45,18 @@ def test_hex_provider_tokens_are_masked():
 
 
 def test_a_secret_after_long_text_is_masked_in_linear_time():
-    for part in ("key-a", "sk.eyJ", "dp.st.", "MTAx.", "&sig=%", "secret_", '"auth":"aaaa', "Authorization: Token a"):
+    for part in (
+        "key-a",
+        "sk.eyJ",
+        "dp.st.",
+        "MTAx.",
+        "&sig=%",
+        "secret_",
+        '"auth":"aaaa',
+        '"auth"\n:\n"a',
+        "?sig=a",
+        "Authorization: Token a",
+    ):
         for text in (part * (40_000 // len(part)), part + "a" * 40_000 + "!"):
             started = time.perf_counter()
             masked = redactor(True).mask(f"{text} GOCSPX-FAKEfakeFAKEfake0000")[0]
