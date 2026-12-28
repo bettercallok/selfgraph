@@ -255,6 +255,8 @@ STRATEGIES = ("bfs", "dfs", "ppr")
 _POOL_FACTOR = 4
 _WEAK_RESTART = 1e-6
 _RELATION_SEEDS = 10
+_WRITTEN_TYPE = re.compile(r"[A-Za-z0-9_]+")
+_ASKING = frozenset({"where", "whom", "whose"})
 _PPR_DAMPING = 0.5
 _PPR_MAX_ITERATIONS = 50
 _PPR_TOLERANCE = 1e-6
@@ -2245,7 +2247,9 @@ async def _relation_seeds(
 
     A store that reads seed candidates and a namespace with no seed index give no seeds, since listing their relation
     types would read every relation. Nor does a query whose other words match a seed: `who owns payments` asks about
-    the payments entity, not about every OWNS relation. A type with no relation at the time of the read is ignored.
+    the payments entity, not about every OWNS relation. When its other words match nothing, the query gives seeds only
+    if it writes a type it names as stored, as `What WORKS_AT relationships are recorded?` does. A type with no
+    relation at the time of the read is ignored.
 
     @param graph (SelfGraph): the open graph.
     @param ns (str): the namespace to read.
@@ -2267,12 +2271,13 @@ async def _relation_seeds(
     if stored is None:
         return []
     docs = [_entity_doc(entity) for entity, _ in scored]
+    written = set(_WRITTEN_TYPE.findall(query))
     read: dict[str, list[Relation]] = {}
     while True:
         live = [t for t in stored if read.get(t) != []]
         types, words = _queried_types(live, graph.schema, query, stems, synonyms, not scored)
-        others = {t for t in tokens if stem(t) not in words}
-        if any(_matched(others, folded, _stems(doc)) for folded, doc in docs):
+        others = {t for t in tokens if stem(t) not in words and t not in _ASKING}
+        if others and (written.isdisjoint(types) or any(_matched(others, folded, _stems(doc)) for folded, doc in docs)):
             return []
         unread = [t for t in types[:_RELATION_SEEDS] if t not in read]
         if not unread:

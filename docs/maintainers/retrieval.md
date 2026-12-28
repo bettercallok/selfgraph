@@ -42,7 +42,11 @@ See the [retrieval reference](../retrieval.md#how-it-works) for API behavior.
    holds every word of it or of an alias (or, from the `synonyms` tier, of a
    synonym) and the graph stores a relation of it. With no other seed, a type
    whose name holds every query word counts too, so `owner` finds
-   `HAS_BILLING_OWNER`. Beside other seeds they are weak and break no ties in the
+   `HAS_BILLING_OWNER`. When the query holds words outside the types it names
+   (`where`, `whom`, and `whose` aside) and no seed matches them, it seeds only
+   if it writes one of those types as stored, case and underscores included, so
+   `who owns payments` seeds nothing with no payments entity while
+   `What WORKS_AT relationships are recorded?` still seeds. Beside other seeds they are weak and break no ties in the
    context.
 2. **Traverse.** Current relations are walked in BFS or DFS order up to `depth`
    hops. This collects up to `max_nodes` entities and the relations among them.

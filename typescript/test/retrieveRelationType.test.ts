@@ -83,6 +83,21 @@ function suite(spec: StoreSpec): void {
     expect(await seeds(g, "who works on payments")).toEqual(["service:payment-api"]);
   });
 
+  it("gains no relation type seeds for a query about a missing entity", async () => {
+    const g = open();
+    const people = ["Ann", "Bob", "Cy", "Dee"];
+    const boats = ["Skiff", "Sloop", "Yawl", "Ketch"];
+    for (const name of people) await g.entities.create(name, "Person");
+    for (const name of boats) await g.entities.create(name, "Boat");
+    for (const [i, person] of people.entries())
+      await g.relations.create(`person:${person.toLowerCase()}`, "OWNS", `boat:${boats[i].toLowerCase()}`);
+    const result = await g.retrieve("who owns payments");
+    expect(result.seeds).toEqual([]);
+    expect(result.reason).toBe("no_seeds_matched");
+    expect(await seeds(g, "who OWNS payments")).toHaveLength(8);
+    expect(await seeds(g, "who owns")).toHaveLength(8);
+  });
+
   it("matches part of a relation type only when nothing else seeds", async () => {
     const g = await link(open(), "HAS_BILLING_OWNER");
     expect(await seeds(g, "owner")).toEqual(BOTH);

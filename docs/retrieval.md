@@ -749,7 +749,9 @@ cursor carries the range as given, so pass the same range on every page.
    collected too. When no seed matches a word outside it, a relation type the
    query names (`works at` for `WORKS_AT`), by the type or a schema alias, or by a
    schema synonym from the `synonyms` tier up, seeds the entities at both ends
-   of its relations. These take only seed places left free, at most 10. Beside
+   of its relations. A query with other words that match nothing, such as
+   `who owns payments` with no payments entity, gets these seeds only when it
+   writes the type as stored (`What WORKS_AT relationships are recorded?`). These take only seed places left free, at most 10. Beside
    other seeds they are walked last, as weak ones are.
 2. **Traverse.** Follow relations up to `depth` hops with BFS, DFS, or
    PageRank ranking. Return up to `max_nodes` entities in the subgraph. An

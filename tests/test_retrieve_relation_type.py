@@ -72,6 +72,20 @@ def test_a_query_that_names_an_entity_or_asks_about_one_gains_no_relation_type_s
     assert seeds(g, "who works on payments") == ["service:payment-api"]
 
 
+def test_a_query_about_a_missing_entity_gains_no_relation_type_seeds():
+    g = fresh_graph("by-type-missing")
+    people = [("Ann", "Person"), ("Bob", "Person"), ("Cy", "Person"), ("Dee", "Person")]
+    boats = [("Skiff", "Boat"), ("Sloop", "Boat"), ("Yawl", "Boat"), ("Ketch", "Boat")]
+    for name, kind in (*people, *boats):
+        run(g.entities.create(name, kind))
+    for (person, _), (boat, _) in zip(people, boats, strict=True):
+        run(g.relations.create(f"person:{person.lower()}", "OWNS", f"boat:{boat.lower()}"))
+    result = run(g.retrieve("who owns payments"))
+    assert result.seeds == [] and result.reason == "no_seeds_matched"
+    assert len(seeds(g, "who OWNS payments")) == 8
+    assert len(seeds(g, "who owns")) == 8
+
+
 def test_part_of_a_relation_type_matches_only_when_nothing_else_seeds():
     g = linked("by-type-part", "HAS_BILLING_OWNER")
     assert seeds(g, "owner") == ["person:ann", "company:acme"]

@@ -205,6 +205,8 @@ const GREP_MIN_ASCII = 3;
 const POOL_FACTOR = 4;
 const WEAK_RESTART = 1e-6;
 const RELATION_SEEDS = 10;
+const WRITTEN_TYPE = /[A-Za-z0-9_]+/g;
+const ASKING = new Set(["where", "whom", "whose"]);
 const PPR_DAMPING = 0.5;
 const PPR_MAX_ITERATIONS = 50;
 const PPR_TOLERANCE = 1e-6;
@@ -2429,7 +2431,7 @@ async function storedRelationTypes(
 /**
  * Seed the entities at both ends of the relations whose type the query names.
  *
- * A store that reads seed candidates and a namespace with no seed index give no seeds, since listing their relation types would read every relation. Nor does a query whose other words match a seed: `who owns payments` asks about the payments entity, not about every OWNS relation. A type with no relation at the time of the read is ignored.
+ * A store that reads seed candidates and a namespace with no seed index give no seeds, since listing their relation types would read every relation. Nor does a query whose other words match a seed: `who owns payments` asks about the payments entity, not about every OWNS relation. When its other words match nothing, the query gives seeds only if it writes a type it names as stored, as `What WORKS_AT relationships are recorded?` does. A type with no relation at the time of the read is ignored.
  *
  * @param graph (GraphAccess): the open graph.
  * @param store (GraphPrimitives): the graph reader.
@@ -2463,13 +2465,18 @@ async function relationSeeds(
   const stored = await storedRelationTypes(graph, store, ns, asked);
   if (stored === null) return [];
   const docs = scored.map(([entity]) => entityDoc(entity));
+  const written = new Set(query.match(WRITTEN_TYPE) ?? []);
   const read = new Map<string, Relation[]>();
   let types: string[];
   while (true) {
     const live = [...stored].filter((t) => read.get(t)?.length !== 0);
     const [named, words] = queriedTypes(live, graph.schema, query, stems, synonyms, !scored.length);
-    const others = new Set([...queryTokens].filter((t) => !words.has(stem(t))));
-    if (docs.some(([folded, doc]) => matched(others, folded, stemSet(doc)).length)) return [];
+    const others = new Set([...queryTokens].filter((t) => !words.has(stem(t)) && !ASKING.has(t)));
+    if (
+      others.size &&
+      (!named.some((t) => written.has(t)) || docs.some(([folded, doc]) => matched(others, folded, stemSet(doc)).length))
+    )
+      return [];
     types = named.slice(0, RELATION_SEEDS);
     const unread = types.filter((t) => !read.has(t));
     if (!unread.length) break;
