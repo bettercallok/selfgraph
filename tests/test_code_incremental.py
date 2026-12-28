@@ -70,6 +70,44 @@ def test_interrupted_code_index_retries_unlinked_version(tmp_path, monkeypatch, 
     asyncio.run(scenario())
 
 
+@pytest.mark.skipif(not KUZU, reason="requires an embedded auto-commit store")
+def test_a_file_deleted_after_an_interrupted_index_is_retired(tmp_path, monkeypatch):
+    root = tree(tmp_path / "app", {"b.py": "def other():\n    pass\n"})
+    path = str(tmp_path / "graph")
+    record = client.record_source
+
+    async def interrupt(*args, **kwargs):
+        raise RuntimeError("interrupted index")
+
+    async def record_then_interrupt(*args, **kwargs):
+        await record(*args, **kwargs)
+        raise RuntimeError("interrupted index")
+
+    async def scenario():
+        async with SelfGraph(EmbeddedStore(path)) as graph:
+            await graph.code.index(root)
+
+        for name, point, stop in [
+            ("b.py", "record_source", record_then_interrupt),
+            ("a.py", "link_version", interrupt),
+        ]:
+            tree(root, {name: "def twice(x):\n    return x * 2\n"})
+            with monkeypatch.context() as patch:
+                patch.setattr(client, point, stop)
+                async with SelfGraph(EmbeddedStore(path)) as graph:
+                    with pytest.raises(RuntimeError, match="interrupted index"):
+                        await graph.code.index(root)
+
+            (Path(root) / name).unlink()
+            async with SelfGraph(EmbeddedStore(path)) as graph:
+                assert len((await graph.relations.list(from_entity=f"file:{name}")).items) == 1
+                assert statuses(await graph.code.index(root)) == {name: "removed"}
+                assert (await graph.relations.list(from_entity=f"file:{name}")).items == []
+                assert statuses(await graph.code.index(root)) == {}
+
+    asyncio.run(scenario())
+
+
 def test_a_second_run_over_unchanged_files_writes_nothing():
     g = fresh_graph("code-again")
     run(g.code.index(str(FIXTURE)))

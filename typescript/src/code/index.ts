@@ -791,18 +791,19 @@ export class Code {
   }
 
   /**
-   * Retire the sources of indexed files that are gone, keeping one that another insert wrote to.
+   * Retire the sources of indexed files that are gone, linked or left unlinked by a stopped run, keeping one that another insert wrote to.
    *
    * @param paths (string[]): the source ids.
    * @param out (RunOutput): the run's file statuses, warnings, and skipped files, appended to.
    * @return (Promise<void>): nothing.
    */
   private async remove(paths: string[], { files, warnings, skipped }: RunOutput): Promise<void> {
-    const versions = await this.graph.read((store, ns) => currentVersions(store, ns, paths));
+    const rows = await this.graph.read((store, ns) => ops.nodesWhere(store, ns, L_SOURCE_VERSION, "source_id", paths));
+    const held = new Set(rows.filter((row) => row.replaced_by == null).map((row) => row.source_id));
     const { contradiction, caps } = this.graph.contradictionFor(null, this.graph.schema);
     const settle = contradiction === "supersede" ? caps : null;
     for (const path of paths) {
-      if (!versions.has(path)) continue;
+      if (!held.has(path)) continue;
       const at = now();
       const removed = await unlessTaken(
         path,

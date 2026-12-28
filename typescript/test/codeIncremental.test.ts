@@ -97,6 +97,42 @@ describe.skipIf(!available("python"))("incremental code index", () => {
     });
   }
 
+  const interrupted = tempKuzu("sg-code-deleted-");
+  it("retires a file deleted after an interrupted index", async () => {
+    const root = tree(join(dir, "interrupted"), { "b.py": "def other():\n    pass\n" });
+    const error = new Error("interrupted index");
+    const record = provenance.recordSource;
+    {
+      await using graph = new SelfGraph(new KuzuStore(interrupted));
+      await graph.code.index(root);
+    }
+
+    for (const name of ["b.py", "a.py"]) {
+      tree(root, { [name]: "def twice(x):\n    return x * 2\n" });
+      const spy =
+        name === "b.py"
+          ? vi.spyOn(provenance, "recordSource").mockImplementationOnce(async (...args) => {
+              await record(...args);
+              throw error;
+            })
+          : vi.spyOn(provenance, "linkVersion").mockRejectedValueOnce(error);
+      try {
+        await using graph = new SelfGraph(new KuzuStore(interrupted));
+        await expect(graph.code.index(root)).rejects.toThrow("interrupted index");
+      } finally {
+        spy.mockRestore();
+      }
+
+      rmSync(join(root, name));
+      await using graph = new SelfGraph(new KuzuStore(interrupted));
+      const relations = async () => (await graph.relations.list({ from_entity: `file:${name}` })).items;
+      expect(await relations()).toHaveLength(1);
+      expect(statuses(await graph.code.index(root))).toEqual({ [name]: "removed" });
+      expect(await relations()).toEqual([]);
+      expect(statuses(await graph.code.index(root))).toEqual({});
+    }
+  });
+
   it("writes nothing on a second run over unchanged files", async () => {
     const g = open();
     await g.code.index(FIXTURE);

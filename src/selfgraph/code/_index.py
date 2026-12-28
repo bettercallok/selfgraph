@@ -821,7 +821,8 @@ class Code:
             )
 
     async def _remove(self, paths: list[str], out: tuple[list[CodeFile], list[InsertWarning], list[CodeSkip]]) -> None:
-        """Retire the sources of indexed files that are gone, keeping one that another insert wrote to.
+        """Retire the sources of indexed files that are gone, linked or left unlinked by a stopped run, keeping one
+        that another insert wrote to.
 
         @param paths (list[str]): the source ids.
         @param out (tuple[list[CodeFile], list[InsertWarning], list[CodeSkip]]): the run's file statuses, warnings, and
@@ -830,7 +831,8 @@ class Code:
         files, warnings, skipped = out
         ns = self._c.namespace
         reader = await self._c._reader()
-        versions = await _current_versions(reader, ns, paths)
+        rows = await _ops._nodes_where(reader, ns, L_SOURCE_VERSION, "source_id", paths)
+        held = {row["source_id"] for row in rows if row.get("replaced_by") is None}
         mode, caps = self._c._contradiction_for(None, self._c._schema)
         settle = caps if mode in ("supersede", "llm") else None
 
@@ -846,7 +848,7 @@ class Code:
             return await _ops.remove_source(tx, ns, path, at, at, settle)
 
         for path in paths:
-            if path not in versions:
+            if path not in held:
                 continue
             try:
                 removed = await self._c._in_tx(partial(retire, path=path, at=now()))
