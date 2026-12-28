@@ -67,7 +67,7 @@ export const PATTERNS: ReadonlyArray<readonly [string, string, string]> = [
     String.raw`(?=[A-Za-z]*[0-9+/=]|[A-Za-z]{24})(?=(?:[A-Za-z0-9+/]{4})*?(?:O[g-v]|[A-Za-z0-9+/][DTjz][o-r]|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]6))(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{4}|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{2}==)(?=["'])`,
     "[redacted]",
   ],
-  ["[?&]sig=", "(?=[A-Za-z%+/_-]*[0-9])[A-Za-z0-9%+/_-]{20,}={0,2}|[A-Za-z0-9+/]{43}=", "[redacted]"],
+  ["[?&;]sig=", "(?=[A-Za-z%+/_-]*[0-9])[A-Za-z0-9%+/_-]{20,}={0,2}|[A-Za-z0-9+/]{43}=", "[redacted]"],
   [
     `${NAME}=[ \\t]*`,
     `${QUOTED}|(?![=>\\[])(?=${VALUE}*[0-9])(?=${VALUE}*[A-Za-z])${VALUE}{6,}(?![^ \\t\\r\\n"'\`,;&)])`,
