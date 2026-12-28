@@ -116,6 +116,10 @@ Text mode summarizes these results, the same way in both CLIs:
 Any other result, and every result in `json` mode, prints the JSON. Errors print
 the same structured lines on stderr in both modes ([exit codes](#exit-codes)).
 
+**Lists.** A command that prints a list prints it as `{"items": [...], "next_cursor": ...}`, with
+`next_cursor` null on the last page or when the command does not page, as for `entity find`,
+`relation versions`, `preference versions`, and `maintenance duplicate-entities`.
+
 **Notes.** A command that succeeds but did nothing, or likely not what you meant,
 says so on stderr in a line that starts with `note:`. The exit code stays 0,
 stdout does not change, and `-q` hides the line.
@@ -180,7 +184,7 @@ last line break.
 | `code hook install [DIR...]` | Writes git hooks that index the code again after each commit, merge, and checkout. See [`code hook install`](#code-hook-install). |
 | `code impact ID` | Follows calls from a code entity, or with `--diff [RANGE]` from what a git range changes, transitively. See [`code impact`](#code-impact). |
 | `entity` | `create`, `get`, `list`, `find`, `evidence`, `merges`, `unmerge`, `retype ID TYPE`, `update`, `delete`. `list --placeholder` lists only placeholders. |
-| `relation` | `create`, `get`, `list`, `versions`, `evidence`, `update`, `certify ID --by NAME`, `uncertify`, `delete`. |
+| `relation` | `create`, `get`, `list`, `versions`, `evidence`, `update`, `certify ID --by NAME [--note TEXT]`, `uncertify`, `delete`. |
 | `preference` | `create`, `get`, `list`, `versions`, `update`, `delete`. |
 | `source` | `list`, `get ID`, `check ID FILE`, `retire ID [--at TIME]`, `erase ID --yes` ([Sources](resources.md#sources)). `erase` needs `--yes`, or `--dry-run` to print what it would delete and write nothing. `check` compares the stored evidence quotes with the text in `FILE`, or `-` for stdin, and prints the ones that drifted. |
 | `decision` | `create`, `get`, `list`, `update`, `delete`. `create` without `--step` records no steps. |
@@ -304,6 +308,7 @@ than one, and pass no query with it. See [Retrieval](retrieval.md) and
 | `--skip-hubs` | | Do not walk through [hubs](trust.md#hubs). |
 | `--context-only` | | Print just the context text instead of the JSON result. |
 | `--numbered` | | Number each context record and list it in `evidence`. See [citing the context](retrieval.md#citing-the-context). |
+| `--explain` | | Give each seed the parts of its score. See [score parts](retrieval.md#score-parts). |
 
 ### `search`
 
@@ -321,6 +326,7 @@ the hits as JSON, best first, with no walk and no context. See
 | `--as-of` | | Read the graph at this time. |
 | `--known-at` | | Read only what the graph held at this time. |
 | `--valid-from`, `--valid-to`, `--valid-mode` | `overlaps` | Read over a range of event time instead. |
+| `--explain` | | Give each hit the parts of its score. See [score parts](retrieval.md#score-parts). |
 
 ### `neighbors` and `path`
 
@@ -463,7 +469,7 @@ in [Code](code.md#table-mappings). No extra flags are needed.
 
 ```bash
 selfgraph --store kuzu --uri code.kuzu --namespace myapp code index ./myapp
-selfgraph --store kuzu --uri code.kuzu --namespace myapp code index ./api ./lib --language python --watch
+selfgraph --store kuzu --uri code.kuzu --namespace backend code index ./api ./lib --language python --watch
 ```
 
 Runs [`graph.code.index`](code.md) on one directory or remote git URL, or up to
@@ -742,6 +748,7 @@ methods (`runCypher`) and options in a trailing object
 | `entities.retype(id, type)` | `entity retype ID TYPE` | `retype_entity` `id`, `type` |
 | `relations.create(from_entity, type, to_entity)` | `relation create FROM TYPE TO` | `create_relation` `from_entity`, `type`, `to_entity` |
 | `relations.list(from_entity=, to_entity=)` | `relation list --from --to` | `list_relations` `from_entity`, `to_entity` |
+| `relations.list(certified=)` | `relation list --certified`, `--no-certified` | `list_relations` `certified` |
 | `relations.list(as_of=, known_at=)` | `relation list --as-of --known-at` | `list_relations` `as_of`, `known_at` |
 | `relations.list(valid_from=, valid_to=, valid_mode=)`, also `search`, `retrieve`, `neighbors` | `--valid-from`, `--valid-to`, `--valid-mode` | `valid_from`, `valid_to`, `valid_mode` |
 | `insert.facts(..., placeholders=True)`, `entities.list(placeholder=True)` | `insert facts --placeholders`, `entity list --placeholder` | `insert_facts` `placeholders`, `list_entities` `placeholder` |
@@ -751,7 +758,7 @@ methods (`runCypher`) and options in a trailing object
 | `evidence=[{...}]` on `relations.create` | `relation create --evidence JSON` | `create_relation` `evidence` |
 | `relations.versions(id, newest_first=False)` | `relation versions ID --oldest-first` | `relation_versions` `newest_first: false` |
 | `relations.evidence` | `relation evidence` | `relation_evidence` |
-| `relations.certify(id, by=)`, `uncertify(id)` | `relation certify ID --by NAME`, `relation uncertify ID` | `certify_relation` `id`, `by`; `uncertify_relation` |
+| `relations.certify(id, by=, note=)`, `uncertify(id)` | `relation certify ID --by NAME --note TEXT`, `relation uncertify ID` | `certify_relation` `id`, `by`, `note`; `uncertify_relation` |
 | `readiness()`, `check_answerable(question, terms=)` | `readiness`, `check-answerable QUESTION --term T` | `check_readiness`, `check_answerable` |
 | `retrieve(..., numbered=True)`, `check_citations(answer, result)` | `retrieve --numbered`, `check-citations ANSWER_FILE --evidence FILE` | `retrieve` `numbered`, `check_citations` `answer` |
 | `namespaces()`, `SelfGraph(namespace=)` | `namespaces`, `--namespace` | `list_namespaces`, `use_namespace` |
@@ -802,7 +809,7 @@ One line per change, then a count of each kind:
 | `--entity ID` | Keeps only changes that involve [that entity](retrieval.md#one-entity). |
 | `--timeline` | Prints `AT CHANGE ID` in [time order](retrieval.md#timeline) instead of grouped lines. |
 | `--limit N`, `--cursor C` | Print one [page](retrieval.md#pages), then `Next cursor: CURSOR` while more follow. Keep `--since` and `--entity` the same. |
-| `--json` | Prints the typed result, with `limitations` and `next_cursor`. With `--timeline` it prints `events`. |
+| `--json` | Prints the typed result, with `limitations`, `limitation_codes`, and `next_cursor`. With `--timeline` it prints `since`, `until`, `events`, `limitations`, `limitation_codes`, and `next_cursor`. |
 
 Entity edits and event time corrections are not visible. See
 [diff semantics and limits](retrieval.md#changes-between-known-times).

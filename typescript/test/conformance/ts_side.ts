@@ -4570,6 +4570,71 @@ async function sourcesRetire(graph: SelfGraph): Promise<object> {
 }
 
 /**
+ * State a decision written by hand in a source, and list and merge a certified relation, as the Python side does.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+ * @return (Promise<object>): the warnings, the decision after the insert and after the retire, the relations by filter, and the errors.
+ */
+async function reviewedByHand(graph: SelfGraph): Promise<object> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_by_hand` });
+  const people = [
+    { type: "Person", name: "Ann" },
+    { type: "Person", name: "Ann Lee" },
+    { type: "Tool", name: "SQL" },
+  ];
+  const links = ["KNOWS", "TEACHES", "USES"].map((type) => ({
+    from_entity: "person:ann",
+    type,
+    to_entity: "tool:sql",
+  }));
+  const ids = (await g.insert.facts({ entities: people, relations: links })).relations.map((r) => r.id).sort();
+  const made = await g.decisions.create("Use SQL", {
+    actor_entity: "person:ann",
+    rationale: "Reviewed.",
+    status: "active",
+  });
+  const note = {
+    ...{ title: "use  sql", actor_entity: "person:ann", rationale: "Heard.", status: "reversed" as const },
+    ...{ steps: [ids[0]!], alternative_entities: ["tool:sql", "tool:sql"], event_time: "2024-01-01" },
+  };
+  const result = await g.insert.facts({ decisions: [note] }, { source_id: "chat" });
+  const held = async () => {
+    const d = (await g.decisions.get(made.id))!;
+    return [d.title, d.status, d.rationale, d.steps.length, d.alternative_entities, d.event_time];
+  };
+  const warnings = result.warnings.map((w) => [w.code, w.source_id, w.message]);
+  const stated = await held();
+  await g.sources.retire("chat");
+  const retired = await held();
+  const marked = await g.relations.certify(ids[1]!, { by: "ops", note: "Checked.\nTwice." });
+  const mark = marked.certifications.map((c) => [c.by, c.note]);
+  const pages: unknown[] = [];
+  for (const certified of [true, false]) {
+    const page = await g.relations.list({ certified, limit: 1 });
+    pages.push([page.items.map((r) => r.id), page.next_cursor]);
+  }
+  const errors: unknown[] = [];
+  const badMark = { by: "ops", at: "2024-01-01", note: " " };
+  for (const call of [
+    () => g.entities.merge("person:ann-lee", "person:ann"),
+    () => g.entities.update("tool:sql", { name: "Postgres" }),
+    () => g.relations.certify(ids[1]!, { by: "" }),
+    () => g.relations.certify(ids[1]!, { by: "ops", note: "a\x00b" }),
+    () => g.relations.list({ certified: "yes" as never }),
+    () => g.insert.facts({ relations: [{ ...links[0]!, certifications: [badMark] }] }),
+  ]) {
+    try {
+      await call();
+      errors.push("accepted");
+    } catch (exc) {
+      if (!(exc instanceof ValidationError)) throw exc;
+      errors.push([exc.code, exc.field ?? null, exc.message]);
+    }
+  }
+  return { warnings, stated, retired, mark, pages, errors };
+}
+
+/**
  * Check the quotes of one source against changed texts, as the Python side does.
  *
  * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
@@ -5567,6 +5632,27 @@ async function sourceRestoreBoundaries(graph: SelfGraph): Promise<unknown[]> {
   return result;
 }
 
+async function restatedStance(graph: SelfGraph): Promise<unknown[]> {
+  const pref = { subject_entity: "person:robert", key: "shell", value_entity: "tool:c" };
+  const out: unknown[] = [];
+  let last = "";
+  for (const [source_id, stance] of [
+    ["a", "preference"],
+    ["b", "disinterest"],
+    ["a", "preference"],
+    ["c", "preference"],
+    ["d", "disinterest"],
+  ] as const) {
+    const stated = await graph.insert.facts({ preferences: [{ ...pref, stance }] }, { source_id });
+    out.push(stated.preferences.map((p) => [p.id, p.revision, p.is_current]));
+    out.push(stated.warnings.map((w) => w.code));
+    last = stated.preferences[0]!.id;
+  }
+  await graph.preferences.delete(last);
+  const listed = (await graph.preferences.list("person:robert", { key: "shell" })).items;
+  return [...out, listed.map((p) => [p.id, p.revision])];
+}
+
 export async function write(graph: SelfGraph): Promise<Record<string, unknown>> {
   const out: Record<string, unknown> = {};
   const storedErrors: unknown[] = [];
@@ -5743,6 +5829,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.failed_entities_retry = await failedEntitiesRetry(graph);
   out.line_ending_sync = await lineEndingSync(graph);
   out.sources_retire = await sourcesRetire(graph);
+  out.reviewed_by_hand = await reviewedByHand(graph);
   out.sources_check_quotes = await sourcesCheckQuotes(graph);
   out.sources_erase = await sourcesErase(graph);
   out.unmerged_by_hand = await unmergedByHand(graph);
@@ -6076,6 +6163,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   });
   const left = await joined.entities.merge("person:robert", "person:rob");
   out.merge_conflicts = left.warnings.map((w) => [w.code, w.message]);
+  out.restated_stance = await restatedStance(joined);
   const keeps = new SelfGraph(graph.store, {
     namespace: `${graph.namespace}_merge_retired`,
     resolver: "exact",
@@ -6981,7 +7069,7 @@ async function placeholders(graph: SelfGraph): Promise<unknown> {
   const actor = await sched.entities.create("Alice", "Person");
   await sched.decisions.create("Ship now", { actor_entity: actor.id, event_time: "2020-01-01" });
   await sched.decisions.create("Use SQLite", { actor_entity: actor.id, event_time: "2099-01-01" });
-  out.scheduled_decision_readiness = (await sched.readiness()).counts.decisions;
+  out.scheduled_decision_readiness = (await sched.readiness()).counts?.decisions;
   out.scheduled_decision_stored = (await sched.decisions.list()).items.map((d) => d.title).sort();
   return toJsonable(out);
 }
@@ -7362,6 +7450,11 @@ async function searchHits(graph: SelfGraph): Promise<Record<string, unknown>> {
   }
   const ranked = await g.retrieve("Ann parser", { rerank: "lexical", numbered: true });
   out.ranked_context = ranked.evidence!.map((e) => [e.kind, e.id, e.text]);
+  const explained = await g.search("charge card", { rerank: "lexical", explain: true });
+  out.explained = explained.hits.map((h) => [h.id, h.parts ?? null]);
+  const seeded = await g.retrieve("charge card", { rerank: "lexical", explain: true });
+  out.explained_seeds = seeded.seeds.map((s) => [s.id, s.parts ?? null]);
+  out.rerank_scores = seeded.context_records.map((r) => [r.id, r.score, r.start_offset, r.metadata]);
   const acc = new SelfGraph(graph.store, { namespace: `${graph.namespace}_acc` });
   const corpus = [
     "kappa beta epsilon beta theta theta theta.",

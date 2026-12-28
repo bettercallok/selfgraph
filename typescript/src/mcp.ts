@@ -29,6 +29,7 @@ import {
   type ExtractionInstructions,
   type ExtractionPrompts,
   type FactsInput,
+  type RetrievalSeed,
   Stance,
   Status,
   validationError,
@@ -245,6 +246,7 @@ export const FACTS_SCHEMA: JsonSchema = {
         by: described("string", "Who certified it."),
         at: described("string", "When, ISO 8601."),
         until: described("string", "Valid until, ISO 8601."),
+        note: described("string", "Why it was certified."),
       }),
     }),
     preferences: items("Preferences an entity holds.", ["subject_entity", "key", "value_entity"], {
@@ -1026,8 +1028,8 @@ export const TOOLS: Tool[] = [
   tool({
     name: "list_relations",
     description:
-      "List current relationships, optionally filtered by endpoints and/or type. include_invalidated also lists " +
-      "relationships a contradiction retired, with invalidated_at and invalidated_by set. as_of lists the versions valid " +
+      "List current relationships, optionally filtered by endpoints and/or type. certified true lists only those a " +
+      "person verified, false only the others. include_invalidated also lists relationships a contradiction retired, with invalidated_at and invalidated_by set. as_of lists the versions valid " +
       "at that time, and known_at only what the graph held then, as in retrieve. valid_from (inclusive) and " +
       "valid_to (exclusive), ISO 8601 or relative such as 7d, list instead the versions valid at some time in that " +
       "event-time range; valid_mode starts keeps only those that took effect in it.",
@@ -1037,6 +1039,7 @@ export const TOOLS: Tool[] = [
       to_entity: optStr,
       limit,
       cursor,
+      certified: z.boolean().nullish(),
       include_invalidated: z.boolean().default(false),
       as_of: optStr,
       known_at: optStr,
@@ -1051,6 +1054,7 @@ export const TOOLS: Tool[] = [
         to_entity: a.to_entity,
         limit: a.limit,
         cursor: a.cursor,
+        certified: a.certified,
         include_invalidated: a.include_invalidated,
         as_of: a.as_of,
         known_at: a.known_at,
@@ -1118,14 +1122,16 @@ export const TOOLS: Tool[] = [
   tool({
     name: "certify_relation",
     description:
-      "Mark a current relation as verified by someone (by). A certified relation is not retired by a supersede " +
-      "contradiction or a replaced source, and retrieval lists it first, marked [certified].",
-    input: { id: str, by: str },
-    run: (g, a) => g.relations.certify(a.id, { by: a.by }),
+      "Mark a current relation as verified by someone (by), with an optional reason (note). A certified relation is " +
+      "not retired by a supersede contradiction or a replaced source, and retrieval lists it first, marked [certified].",
+    input: { id: str, by: str, note: optStr },
+    run: (g, a) => g.relations.certify(a.id, { by: a.by, note: a.note }),
   }),
   tool({
     name: "uncertify_relation",
-    description: "Remove the certification of a relation.",
+    description:
+      "Remove the certification of a relation. In supersede or llm contradiction mode this retires the relation at " +
+      "once when newer facts fill its max_count endpoint.",
     input: { id: str },
     run: (g, a) => g.relations.uncertify(a.id),
   }),
@@ -1354,7 +1360,8 @@ export const TOOLS: Tool[] = [
     description:
       "List the history stored in the known-time window (since, until], deletes included; entity edits are not visible. " +
       "entity keeps only the changes that involve that entity id, for what changed about it. timeline returns since, " +
-      "until, events (each {at, change, record}, oldest first), limitations and next_cursor instead of the lists. " +
+      "until, events (each {at, change, record}, oldest first), limitations, limitation_codes and next_cursor " +
+      "instead of the lists. " +
       "limit (default 50, also when null) pages the changes in timeline order; pass next_cursor back as cursor, " +
       "with the same since and entity, for the next page.",
     input: {
@@ -1388,9 +1395,11 @@ export const TOOLS: Tool[] = [
       "walk at hubs. Pass entity_ids (from find_entities) instead of query to start from those entities as the seeds. " +
       "context_format can be prompt (default), compact, markdown, or json. " +
       "numbered numbers each context record in its header (GRAPH #3 | ...) and lists it in evidence as {n, kind, id, " +
-      "text, source_id, source_version, source_ids}, continuing from the last number of this session, so cite records as " +
-      "[n] and check with check_citations. " +
+      "text, labels, source_id, source_version, source_ids, metadata, start_offset, end_offset}, continuing from the " +
+      "last number of this session, so cite records as [n] and check with check_citations. A passage's metadata is its " +
+      "source version's metadata, and its offsets place its chunk in the source text. " +
       "The result holds context, seeds as {id, score}, hubs, conflicts, tiers, and reason, so its size follows budget_tokens. " +
+      "explain gives each seed parts: words (BM25), substring, phrase, and embedding. " +
       "include_subgraph also returns subgraph (every collected record, bounded by max_nodes, not by budget_tokens), " +
       "each seed's entity, and context_records.",
     input: {
@@ -1415,6 +1424,7 @@ export const TOOLS: Tool[] = [
       include_subgraph: z.boolean().default(false),
       format: z.enum(["json", "mermaid"]).default("json"),
       at_commit: optStr,
+      explain: z.boolean().default(false),
     },
     run: async (g, a) => {
       const held = heldEvidence();
@@ -1438,6 +1448,7 @@ export const TOOLS: Tool[] = [
           rerank: a.rerank,
           diversity: a.diversity,
           context_format: a.context_format,
+          explain: a.explain,
         });
         if ((evidenceGraphs.get(held) ?? g) === g) held.push(...(result.evidence ?? []));
         return result;
@@ -1448,11 +1459,11 @@ export const TOOLS: Tool[] = [
         const diagram = subgraphMermaid(result.subgraph);
         if (a.include_subgraph) return { ...result, diagram };
         const { subgraph: _subgraph, context_records: _records, ...rest } = result;
-        return { ...rest, seeds: result.seeds.map(({ id, score }) => ({ id, score })), diagram };
+        return { ...rest, seeds: result.seeds.map(slimSeed), diagram };
       }
       if (a.include_subgraph) return result;
       const { subgraph: _subgraph, context_records: _records, ...rest } = result;
-      return { ...rest, seeds: result.seeds.map(({ id, score }) => ({ id, score })) };
+      return { ...rest, seeds: result.seeds.map(slimSeed) };
     },
   }),
   tool({
@@ -1477,7 +1488,8 @@ export const TOOLS: Tool[] = [
       "or passage. kinds limits the hit kinds and types the entity types, with their schema subtypes. seeds and " +
       "rerank are tiers as in retrieve. Use it to find ids for neighbors, find_path, or retrieve with entity_ids. " +
       "Decisions, preferences, and relations are not hits, so no hits does not mean the graph holds nothing on the " +
-      "topic: call retrieve for them. as_of, known_at, valid_from, valid_to, and valid_mode work as in retrieve.",
+      "topic: call retrieve for them. as_of, known_at, valid_from, valid_to, and valid_mode work as in retrieve. " +
+      "explain gives each hit parts: words (BM25), substring, phrase, embedding, and rerank.",
     input: {
       query: str,
       types: optList,
@@ -1490,6 +1502,7 @@ export const TOOLS: Tool[] = [
       valid_from: optStr,
       valid_to: optStr,
       valid_mode: z.enum(VALID_MODES).default("overlaps"),
+      explain: z.boolean().default(false),
     },
     run: (g, a) =>
       g.search(a.query, {
@@ -1503,6 +1516,7 @@ export const TOOLS: Tool[] = [
         valid_from: a.valid_from,
         valid_to: a.valid_to,
         valid_mode: a.valid_mode,
+        explain: a.explain,
       }),
   }),
   tool({
@@ -1724,6 +1738,16 @@ const graphScope = new AsyncLocalStorage<{ graph: SelfGraph | null }>();
  */
 function heldEvidence(): ContextEvidence[] {
   return evidenceScope.getStore() ?? sessionEvidence;
+}
+
+/**
+ * Keep a seed's id, score, and the parts of its score when explained, as retrieve returns seeds without include_subgraph.
+ *
+ * @param seed (RetrievalSeed): the seed.
+ * @return (Pick<RetrievalSeed, "id" | "score" | "parts">): the slim seed.
+ */
+function slimSeed({ id, score, parts }: RetrievalSeed): Pick<RetrievalSeed, "id" | "score" | "parts"> {
+  return parts ? { id, score, parts } : { id, score };
 }
 const evidenceTurns = new WeakMap<ContextEvidence[], Promise<unknown>>();
 const evidenceGraphs = new WeakMap<ContextEvidence[], SelfGraph>();

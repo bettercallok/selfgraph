@@ -5,6 +5,7 @@ import logging
 import math
 import re
 import secrets
+import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -2282,7 +2283,8 @@ async def _require_renames_uncertified(runner: GraphPrimitives, ns: str, renamed
         edge = min(edges, key=lambda e: e["props"]["id"])
         eid = edge["from_id"] if edge["from_id"] in renamed else edge["to_id"]
         raise ValidationError(
-            f"relation {edge['props']['id']} is certified, and renaming {eid!r} to {renamed[eid]!r} would change it",
+            f"relation {edge['props']['id']} is certified by {edge['props']['certified_by']!r}, and renaming {eid!r} "
+            f"to {renamed[eid]!r} would change it",
             code="relation_certified",
             field="name",
         )
@@ -5328,6 +5330,45 @@ async def list_relations(
     return [_relation_of(r) for r in rows[skip : skip + limit]]
 
 
+async def list_certified(
+    runner: GraphPrimitives,
+    ns: str,
+    *,
+    certified: bool | None,
+    skip: int,
+    limit: int,
+    after: str | None = None,
+    include_invalidated: bool = False,
+    at: AsOf | None = None,
+    **filters: Any,
+) -> list[Relation]:
+    """List relations as list_relations does, keeping only the certified ones, or only the others.
+
+    @param runner (GraphPrimitives): graph runner.
+    @param ns (str): namespace.
+    @param certified (bool | None): whether a listed version is certified, or None for both.
+    @param skip (int): rows to skip.
+    @param limit (int): maximum rows.
+    @param after (str | None): list only relations whose id sorts after this one, for keyset paging.
+    @param include_invalidated (bool): also list invalidated relations.
+    @param at (AsOf | None): list the versions valid at this time instead of the current ones.
+    @param filters (Any): the endpoint and type filters of list_relations.
+    @return (list[Relation]): the relations, in id order.
+    """
+    read = partial(list_relations, runner, ns, include_invalidated=include_invalidated, at=at, **filters)
+    if certified is None:
+        return await read(skip=skip, limit=limit, after=after)
+    reads_all = include_invalidated or explicit(at) is not None
+    kept: list[Relation] = []
+    async for rows in _keyset(
+        lambda last, size: read(skip=0, limit=size, after=last or after), sys.maxsize if reads_all else _PAGE
+    ):
+        kept += [r for r in rows if (r.certified_at is not None) is certified]
+        if len(kept) >= skip + limit:
+            break
+    return kept[skip : skip + limit]
+
+
 class Window(NamedTuple):
     start: datetime | None
     end: datetime | None
@@ -6059,20 +6100,23 @@ def _certified_deleted(edges: Iterable[dict]) -> list[InsertWarning]:
     ]
 
 
-def _certifications(rel: Relation, at: datetime, by: str | None = None) -> dict:
+def _certifications(rel: Relation, at: datetime, by: str | None = None, note: str | None = None) -> dict:
     """Encode a relation version's certifications with the open one ended at a time, and a new one from then by someone.
 
     @param rel (Relation): the stored version.
     @param at (datetime): when the open certification ends, and the new one starts.
     @param by (str | None): who certifies the version from then on, or None to leave it uncertified.
+    @param note (str | None): the reason stored with the new certification.
     @return (dict): the version's certified_at, certified_by, and certifications_json, or none when no certification
         is open and none starts.
     """
     if rel.certified_at is None and by is None:
         return {}
-    history = [{"by": c.by, "at": to_iso(c.at), "until": to_iso(c.until or at)} for c in rel.certifications]
+    history = [
+        {"by": c.by, "at": to_iso(c.at), "until": to_iso(c.until or at), "note": c.note} for c in rel.certifications
+    ]
     if by is not None:
-        history.append({"by": by, "at": to_iso(at), "until": None})
+        history.append({"by": by, "at": to_iso(at), "until": None, "note": note})
     return {
         "certified_at": None if by is None else to_iso(at),
         "certified_by": by,
@@ -6090,7 +6134,7 @@ def _inserted_certifications(rel: RelationInput) -> dict:
         return {}
     last = rel.certifications[-1]
     held = last.until is None
-    history = [{"by": c.by, "at": to_iso(c.at), "until": to_iso(c.until)} for c in rel.certifications]
+    history = [{"by": c.by, "at": to_iso(c.at), "until": to_iso(c.until), "note": c.note} for c in rel.certifications]
     return {
         "certified_at": to_iso(last.at) if held else None,
         "certified_by": last.by if held else None,
@@ -6141,6 +6185,7 @@ async def certify_relation(
     at: datetime,
     mode: str = "off",
     caps: Mapping[str, RelationCap] | None = None,
+    note: str | None = None,
 ) -> Relation:
     """Mark the current version of a relation as verified by someone, in place, or clear the mark when by is None.
 
@@ -6151,13 +6196,18 @@ async def certify_relation(
     @param at (datetime): when it was certified.
     @param mode (str): the endpoint contradiction mode.
     @param caps (Mapping[str, RelationCap] | None): schema endpoint limits.
+    @param note (str | None): the reason stored with the certification.
     @return (Relation): the stored version after certification and settlement, updated when the mark changed.
     """
     _ids._require_str("relation id", rid)
     if by is not None and (not isinstance(by, str) or not by.strip()):
-        raise ValidationError("certified_by must be a non-empty string")
+        raise ValidationError("by must be a non-empty string", field="by")
     if by is not None and _ids._has_surrogate(by):
-        raise ValidationError("certified_by cannot contain unpaired surrogate characters", field="by")
+        raise ValidationError("by cannot contain unpaired surrogate characters", field="by")
+    if note is not None and (not isinstance(note, str) or not note.strip()):
+        raise ValidationError("note must be a non-empty string", field="note")
+    if note is not None and _has_control(note, lines=True):
+        raise ValidationError("note cannot contain control or surrogate characters", field="note")
     edge = await _certifiable(runner, ns, rid)
     if edge is not None:
         for eid in _relation_lock_ids(caps, [(edge["type"], edge["from_id"], edge["to_id"])]):
@@ -6175,8 +6225,8 @@ async def certify_relation(
     rows = []
     for row in filter(None, (edge, shown)):
         was = _relation_of(row)
-        if was.certified_by != by:
-            row["props"] = {**row["props"], **_certifications(was, at, by)}
+        if was.certified_by != by or (note is not None and note != was.certifications[-1].note):
+            row["props"] = {**row["props"], **_certifications(was, at, by, note)}
             rows.append((row["type"], row["from_id"], row["to_id"], row["props"]))
     if rows:
         await _precheck_edges(runner, ns, L_ENTITY, L_ENTITY, rows)
@@ -7316,6 +7366,39 @@ async def _written_by_hand(
     }
 
 
+async def keep_hand_written(
+    runner: GraphPrimitives, ns: str, source_id: str, dec: DecisionTraceInput, stored: DecisionTrace
+) -> tuple[DecisionTraceInput, list[InsertWarning]] | None:
+    """Keep every stored value of a decision written by hand over the ones a source states.
+
+    @param runner (GraphPrimitives): graph runner.
+    @param ns (str): namespace.
+    @param source_id (str): the source that states the decision.
+    @param dec (DecisionTraceInput): the decision as the source states it.
+    @param stored (DecisionTrace): the stored trace with the same id.
+    @return (tuple[DecisionTraceInput, list[InsertWarning]] | None): the decision to write, with a "stored_kept"
+        warning when the source gives another value, or None when the stored one was not written by hand.
+    """
+    support = {stored.id: await _nodes_where(runner, ns, L_EVIDENCE, "target_id", [stored.id])}
+    if not await _written_by_hand(runner, ns, [stored.id], support):
+        return None
+    held = {name: getattr(stored, name) for name in type(dec).model_fields}
+    held["steps"] = [step.relation_id for step in stored.steps]
+    given = {
+        **dict(dec),
+        "title": _ids.normalize_text(dec.title),
+        "alternative_entities": _dedup_list(dec.alternative_entities),
+        "event_time": dec.event_time and aware(dec.event_time),
+    }
+    kept = [name for name in held if name != "id" and given[name] not in (None, [], held[name])]
+    message = (
+        f"decision {stored.id} was written by hand, so it keeps its stored {', '.join(kept)} over what source "
+        f"{source_id} states"
+    )
+    warnings = [InsertWarning(code="stored_kept", message=message)] if kept else []
+    return dec.model_copy(update=held), warnings
+
+
 async def _stale_stances(runner: GraphPrimitives, ns: str, retired: list[dict]) -> list[dict]:
     """The newest versions of the opposite stances the given preferences retired.
 
@@ -7364,28 +7447,29 @@ async def _restore_stances(
     ns: str,
     retired: list[dict],
     support: Callable[[list[str]], Awaitable[tuple[dict[str, list[dict]], Callable[[dict], bool]]]],
-    at: datetime,
+    at: datetime | None,
     known: datetime,
-) -> None:
-    """Bring back the opposite stances some source-retired preferences had superseded that are still stated.
+) -> list[str]:
+    """Bring back the opposite stances some retired or deleted preferences had superseded that are still stated.
 
-    One comes back as a new current revision that starts when the preference that superseded it was retired.
+    One comes back as a new current revision that starts when the preference that superseded it was retired, or at its
+    own start when that preference was deleted.
 
     @param runner (GraphPrimitives): graph runner.
     @param ns (str): namespace.
-    @param retired (list[dict]): the edge rows of the preferences the source retired, read before.
+    @param retired (list[dict]): the edge rows of the retired or deleted preferences, read before.
     @param support (Callable): given ids, reads their evidence rows and whether a row still counts.
-    @param at (datetime): when the preferences were retired.
+    @param at (datetime | None): when the preferences were retired, or None when they were deleted.
     @param known (datetime): the timestamp of the write.
-    @return (None): nothing.
+    @return (list[str]): the ids of the preferences that came back.
     """
     stale = await _stale_stances(runner, ns, retired)
     if not stale:
-        return
+        return []
     ids = [edge["props"]["id"] for edge in stale]
     rows, active = await support(ids)
     hand = await _written_by_hand(runner, ns, ids, rows)
-    retired_at = {e["props"]["id"]: from_iso(e["props"].get("invalidated_at")) or at for e in retired}
+    ends = {e["props"]["id"]: from_iso(e["props"].get("invalidated_at")) or at for e in retired} if at else {}
     restored = [
         (
             edge["type"],
@@ -7395,7 +7479,7 @@ async def _restore_stances(
                 **edge["props"],
                 "revision": _revision(edge) + 1,
                 "event_time": to_iso(
-                    max(effective_time(_preference_of(edge)), retired_at.get(edge["props"].get("invalidated_by"), at))
+                    max(effective_time(_preference_of(edge)), ends.get(edge["props"].get("invalidated_by"), _NEVER))
                 ),
                 "created_at": to_iso(known),
                 "is_current": True,
@@ -7411,6 +7495,7 @@ async def _restore_stances(
     if restored:
         await schedule(runner, ns, [props for *_, props in restored])
         await runner.create_edges(ns, L_PROFILE, L_ENTITY, restored)
+    return [props["id"] for *_, props in restored]
 
 
 def _source_version_start(row: dict, history: list[dict[str, Any]]) -> datetime:
@@ -7981,6 +8066,22 @@ async def require_preference_identities(runner: GraphPrimitives, ns: str, prefer
         _require_same_preference(pid, identities[pid], given)
 
 
+async def _stands_again(runner: GraphPrimitives, ns: str, pref: Preference, source_id: str | None) -> bool:
+    """Tell whether an unchanged statement of a preference its opposite stance retired makes it current again.
+
+    @param runner (GraphPrimitives): graph runner.
+    @param ns (str): namespace.
+    @param pref (Preference): the retired preference.
+    @param source_id (str | None): the source of an undated statement written after the retirement, or None.
+    @return (bool): True when the source never stated it before, or the preference that retired it was deleted.
+    """
+    if source_id is not None:
+        stated = {"target_id": pref.id, "source_id": source_id}
+        if not await runner.match_nodes(ns, L_EVIDENCE, equals=stated, limit=1):
+            return True
+    return pref.invalidated_by is not None and not await preference_exists(runner, ns, pref.invalidated_by)
+
+
 async def upsert_preference(
     runner: GraphPrimitives,
     ns: str,
@@ -7991,12 +8092,14 @@ async def upsert_preference(
     warnings: list[InsertWarning] | None = None,
     settle: bool = True,
     returned: Collection[str] = frozenset(),
+    source_id: str | None = None,
 ) -> Preference:
     """Insert-semantics upsert of a preference: merge properties, versioning on change.
 
     A preference an interrupted update left with no current version is written again from its newest version. One an
-    opposite stance retired stays retired unless the write changes it or names an event time after its retirement,
-    one a replaced source retired is current again, and a reasserted one does not inherit the retired event time.
+    opposite stance retired stays retired unless the write changes it, names an event time after its retirement, or,
+    with settle, is an undated statement from a source that never stated it or finds the opposite stance deleted. One
+    a replaced source retired is current again, and a reasserted one does not inherit the retired event time.
     One given a start a correction replaced keeps the corrected one (see correct_preference).
     With settle, a preference that becomes current settles with its opposite stance by effective time (see
     _settle_preference).
@@ -8010,6 +8113,7 @@ async def upsert_preference(
     @param settle (bool): retire the opposite stance and warn on other values; merges and unmerges turn it off.
     @param returned (Collection[str]): the ids the source states again after its current text dropped them, which come
         back even when unchanged (see returned_targets).
+    @param source_id (str | None): the source that states it, or None without one.
     @return (Preference): the stored version, still retired when the write left a retired one unchanged.
     """
     _validate_strength(pref.strength)
@@ -8061,12 +8165,16 @@ async def upsert_preference(
     )
     if same and current is not None and to_iso(current.event_time) == to_iso(event_time):
         return current
+    ended = base.invalidated_at if base is not None else None
+    undated = source_id if named is None and ended is not None and created_at >= ended else None
     if (
-        same
-        and base.invalidated_at is not None
+        base is not None
+        and same
+        and ended is not None
         and not (named is None and pid in returned)
         and not _by_source(base.invalidated_by)
-        and (named is None or aware(named) <= base.invalidated_at)
+        and (named is None or aware(named) <= ended)
+        and not (settle and await _stands_again(runner, ns, base, undated))
     ):
         return base
     written = await _write_preference_version(
@@ -8089,6 +8197,7 @@ async def upsert_preferences(
     warnings: list[InsertWarning] | None = None,
     settle: bool = True,
     returned: Collection[str] = frozenset(),
+    source_id: str | None = None,
 ) -> list[Preference]:
     """Insert-semantics upsert of many preferences, folding the inputs that share an id into one write.
 
@@ -8105,6 +8214,7 @@ async def upsert_preferences(
     @param warnings (list[InsertWarning] | None): receives the stance and value warnings.
     @param settle (bool): passed to upsert_preference, and drops inputs a later opposite stance overrides.
     @param returned (Collection[str]): passed to upsert_preference.
+    @param source_id (str | None): passed to upsert_preference.
     @return (list[Preference]): each written input's stored version, in input order.
     """
     folded: dict[str, PreferenceInput] = {}
@@ -8137,6 +8247,7 @@ async def upsert_preferences(
             warnings=warnings,
             settle=settle,
             returned=returned,
+            source_id=source_id,
         )
         for pid, pref in folded.items()
         if not settle or last[(pref.subject_entity, _ids.preference_key(pref.key), pref.value_entity)] == pref.stance
@@ -8407,7 +8518,7 @@ async def list_preferences(
 
 
 async def delete_preference(runner: GraphPrimitives, ns: str, pid: str) -> dict[str, int]:
-    """Delete a preference and all of its versions.
+    """Delete a preference and all of its versions, and bring back the opposite stance it retired when still stated.
 
     The count leaves out a version an entity delete wrote only to drop a deleted about_entity.
 
@@ -8420,8 +8531,14 @@ async def delete_preference(runner: GraphPrimitives, ns: str, pid: str) -> dict[
     versions = await _typed_edge_versions(runner, ns, pid, _is_preference_type)
     if not versions:
         raise NotFoundError("Preference", pid, namespace=ns)
+    await runner.lock_node(ns, L_PROFILE, versions[0]["from_id"])
     await _delete_evidence(runner, ns, pid)
     await runner.delete_edges(ns, pid)
+    support = partial(_source_support, runner, ns, "", None)
+    for back in await _restore_stances(runner, ns, versions, support, None, now()):
+        pref = await get_preference(runner, ns, back)
+        if pref is not None:
+            await _settle_preference(runner, ns, pref)
     return {**_NO_DELETES, "deleted_preference_versions": _authored_versions(versions)}
 
 

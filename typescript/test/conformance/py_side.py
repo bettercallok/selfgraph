@@ -3386,6 +3386,54 @@ async def sources_retire(graph):
     }
 
 
+async def reviewed_by_hand(graph):
+    """State a decision written by hand in a source, and list and merge a certified relation, as TypeScript does.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (dict): the warnings, the decision after the insert and after the retire, the relations by filter, and the
+        errors.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_by_hand")
+    people = [{"type": "Person", "name": "Ann"}, {"type": "Person", "name": "Ann Lee"}, {"type": "Tool", "name": "SQL"}]
+    links = [{"from_entity": "person:ann", "type": t, "to_entity": "tool:sql"} for t in ("KNOWS", "TEACHES", "USES")]
+    ids = sorted(r.id for r in (await g.insert.facts({"entities": people, "relations": links})).relations)
+    made = await g.decisions.create("Use SQL", actor_entity="person:ann", rationale="Reviewed.", status="active")
+    note = {
+        **{"title": "use  sql", "actor_entity": "person:ann", "rationale": "Heard.", "status": "reversed"},
+        **{"steps": [ids[0]], "alternative_entities": ["tool:sql", "tool:sql"], "event_time": "2024-01-01"},
+    }
+    result = await g.insert.facts({"decisions": [note]}, source_id="chat")
+
+    async def held():
+        d = await g.decisions.get(made.id)
+        return [d.title, d.status, d.rationale, len(d.steps), d.alternative_entities, d.event_time]
+
+    out = {"warnings": [[w.code, w.source_id, w.message] for w in result.warnings], "stated": await held()}
+    await g.sources.retire("chat")
+    out["retired"] = await held()
+    marked = await g.relations.certify(ids[1], by="ops", note="Checked.\nTwice.")
+    out["mark"] = [[c.by, c.note] for c in marked.certifications]
+    pages = [await g.relations.list(certified=flag, limit=1) for flag in (True, False)]
+    out["pages"] = [[[r.id for r in page.items], page.next_cursor] for page in pages]
+    out["errors"] = []
+    for call in (
+        lambda: g.entities.merge("person:ann-lee", "person:ann"),
+        lambda: g.entities.update("tool:sql", name="Postgres"),
+        lambda: g.relations.certify(ids[1], by=""),
+        lambda: g.relations.certify(ids[1], by="ops", note="a\x00b"),
+        lambda: g.relations.list(certified="yes"),
+        lambda: g.insert.facts(
+            {"relations": [{**links[0], "certifications": [{"by": "ops", "at": "2024-01-01", "note": " "}]}]}
+        ),
+    ):
+        try:
+            await call()
+            out["errors"].append("accepted")
+        except ValidationError as exc:
+            out["errors"].append([exc.code, exc.field, str(exc)])
+    return out
+
+
 async def sources_check_quotes(graph):
     """Check the quotes of one source against changed texts, as the TypeScript side does.
 
@@ -4508,6 +4556,29 @@ async def _source_restore_boundaries(graph):
     return result
 
 
+async def restated_stance(graph):
+    """State a stance, its opposite, and the stance again from an old and a new source, then delete the opposite one.
+
+    @param graph (SelfGraph): a graph that holds person:robert and tool:c.
+    @return (list): the preferences and warning codes of each insert, then the preferences current after the delete.
+    """
+    pref = {"subject_entity": "person:robert", "key": "shell", "value_entity": "tool:c"}
+    out = []
+    for source, stance in (
+        ("a", "preference"),
+        ("b", "disinterest"),
+        ("a", "preference"),
+        ("c", "preference"),
+        ("d", "disinterest"),
+    ):
+        stated = await graph.insert.facts({"preferences": [{**pref, "stance": stance}]}, source_id=source)
+        out.append([[p.id, p.revision, p.is_current] for p in stated.preferences])
+        out.append([w.code for w in stated.warnings])
+    await graph.preferences.delete(stated.preferences[0].id)
+    listed = (await graph.preferences.list("person:robert", key="shell")).items
+    return [*out, [[p.id, p.revision] for p in listed]]
+
+
 async def write(graph):
     from selfgraph.models import CypherResult
 
@@ -4688,6 +4759,7 @@ async def write(graph):
     out["failed_entities_retry"] = await failed_entities_retry(graph)
     out["line_ending_sync"] = await line_ending_sync(graph)
     out["sources_retire"] = await sources_retire(graph)
+    out["reviewed_by_hand"] = await reviewed_by_hand(graph)
     out["sources_check_quotes"] = await sources_check_quotes(graph)
     out["sources_erase"] = await sources_erase(graph)
     out["unmerged_by_hand"] = await unmerged_by_hand(graph)
@@ -4990,6 +5062,7 @@ async def write(graph):
     )
     left = await joined.entities.merge("person:robert", "person:rob")
     out["merge_conflicts"] = [[w.code, w.message] for w in left.warnings]
+    out["restated_stance"] = await restated_stance(joined)
     keeps = SelfGraph(
         store=graph.store,
         namespace=f"{graph.namespace}_merge_retired",
@@ -6834,6 +6907,11 @@ async def search_hits(graph):
         out[name] = {"hits": hits, "tiers": result.tiers}
     ranked = await g.retrieve("Ann parser", rerank="lexical", numbered=True)
     out["ranked_context"] = [[e.kind, e.id, e.text] for e in ranked.evidence]
+    explained = await g.search("charge card", rerank="lexical", explain=True)
+    out["explained"] = [[h.id, h.parts and h.parts.model_dump()] for h in explained.hits]
+    seeded = await g.retrieve("charge card", rerank="lexical", explain=True)
+    out["explained_seeds"] = [[s.id, s.parts and s.parts.model_dump()] for s in seeded.seeds]
+    out["rerank_scores"] = [[r.id, r.score, r.start_offset, r.metadata] for r in seeded.context_records]
     acc = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_acc")
     for i, body in enumerate(
         (
@@ -8073,6 +8151,7 @@ async def diff_windows(graph):
                 "unmerged": [m.id for m in d.entities_unmerged],
                 "sources": [[v.source_id, v.id] for v in d.source_versions_added],
                 "limitations": d.limitations,
+                "limitation_codes": d.limitation_codes,
             }
         )
     return out

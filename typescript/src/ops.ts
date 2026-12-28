@@ -69,6 +69,7 @@ import {
   type JsonObject,
   type NamespaceInfo,
   type Outcome,
+  type ParsedDecisionTraceInput,
   type ParsedEntityInput,
   type ParsedEvidenceInput,
   type ParsedExtraction,
@@ -2622,7 +2623,7 @@ async function requireRenamesUncertified(
   if (edge === undefined) return;
   const eid = renamed.has(edge.from_id) ? edge.from_id : edge.to_id;
   throw new ValidationError(
-    `relation ${String(edge.props.id)} is certified, and renaming ${pyRepr(eid)} to ${pyRepr(renamed.get(eid))} would change it`,
+    `relation ${String(edge.props.id)} is certified by ${pyRepr(edge.props.certified_by)}, and renaming ${pyRepr(eid)} to ${pyRepr(renamed.get(eid))} would change it`,
     { code: "relation_certified", field: "name" },
   );
 }
@@ -5614,6 +5615,35 @@ export async function listRelations(
     .map(relationOf);
 }
 
+/**
+ * List relations as listRelations does, keeping only the certified ones, or only the others.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param certified (boolean | null): whether a listed version is certified, or null for both.
+ * @param args (object): the filters and page window of listRelations.
+ * @return (Relation[]): the relations, in id order.
+ */
+export async function listCertified(
+  runner: Runner,
+  ns: string,
+  certified: boolean | null,
+  args: Parameters<typeof listRelations>[2],
+): Promise<Relation[]> {
+  if (certified === null) return listRelations(runner, ns, args);
+  const readsAll = args.include_invalidated === true || explicit(args.at) !== null;
+  const kept: Relation[] = [];
+  const pages = keyset(
+    (last, limit) => listRelations(runner, ns, { ...args, skip: 0, limit, after: last ?? args.after }),
+    readsAll ? Number.MAX_SAFE_INTEGER : PAGE,
+  );
+  for await (const rows of pages) {
+    for (const r of rows) if ((r.certified_at !== null) === certified) kept.push(r);
+    if (kept.length >= args.skip + args.limit) break;
+  }
+  return kept.slice(args.skip, args.skip + args.limit);
+}
+
 export interface Window {
   start: Date | null;
   end: Date | null;
@@ -6462,12 +6492,18 @@ function certifiedDeleted(edges: Iterable<EdgeRow>): InsertWarning[] {
  * @param rel (Relation): the stored version.
  * @param at (Date): when the open certification ends, and the new one starts.
  * @param by (string | null): who certifies the version from then on, or null to leave it uncertified.
+ * @param note (string | null): the reason stored with the new certification.
  * @return (Props): the version's certified_at, certified_by, and certifications_json, or none when no certification is open and none starts.
  */
-function certifications(rel: Relation, at: Date, by: string | null = null): Props {
+function certifications(rel: Relation, at: Date, by: string | null = null, note: string | null = null): Props {
   if (rel.certified_at === null && by === null) return {};
-  const history = rel.certifications.map((c) => ({ by: c.by, at: toIso(c.at), until: toIso(c.until ?? at) }));
-  if (by !== null) history.push({ by, at: toIso(at), until: null });
+  const history = rel.certifications.map((c) => ({
+    by: c.by,
+    at: toIso(c.at),
+    until: toIso(c.until ?? at),
+    note: c.note,
+  }));
+  if (by !== null) history.push({ by, at: toIso(at), until: null, note });
   return { certified_at: by === null ? null : toIso(at), certified_by: by, certifications_json: dumps(history) };
 }
 
@@ -6482,7 +6518,7 @@ function insertedCertifications(rel: ParsedRelationInput): Props {
   const last = given.at(-1);
   if (last === undefined) return {};
   const held = last.until === null;
-  const history = given.map((c) => ({ by: c.by, at: toIso(c.at), until: toIso(c.until) }));
+  const history = given.map((c) => ({ by: c.by, at: toIso(c.at), until: toIso(c.until), note: c.note }));
   return {
     certified_at: held ? toIso(last.at) : null,
     certified_by: held ? last.by : null,
@@ -6490,18 +6526,6 @@ function insertedCertifications(rel: ParsedRelationInput): Props {
   };
 }
 
-/**
- * Mark the current version of a relation as verified by someone, in place, or clear the mark when by is null.
- *
- * @param runner (Runner): the graph runner.
- * @param ns (string): the namespace.
- * @param rid (string): the relation id.
- * @param by (string | null): who verified it, or null to remove the certification.
- * @param at (Date): when it was certified.
- * @param mode (string): the endpoint contradiction mode.
- * @param caps (ReadonlyMap<string, RelationCap> | null | undefined): schema endpoint limits.
- * @return (Relation): the stored version after certification and settlement.
- */
 /**
  * Read the version a certification marks: the current one, else the newest while its retirement is ahead.
  *
@@ -6537,6 +6561,19 @@ async function validNow(runner: Runner, ns: string, current: Relation | Preferen
   return edges.find((e) => revisionOf(e) === shown.revision)!;
 }
 
+/**
+ * Mark the current version of a relation as verified by someone, in place, or clear the mark when by is null.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param rid (string): the relation id.
+ * @param by (string | null): who verified it, or null to remove the certification.
+ * @param at (Date): when it was certified.
+ * @param mode (string): the endpoint contradiction mode.
+ * @param caps (ReadonlyMap<string, RelationCap> | null | undefined): schema endpoint limits.
+ * @param note (string | null): the reason stored with the certification.
+ * @return (Relation): the stored version after certification and settlement.
+ */
 export async function certifyRelation(
   runner: Runner,
   ns: string,
@@ -6545,13 +6582,20 @@ export async function certifyRelation(
   at: Date,
   mode: string = "off",
   caps?: ReadonlyMap<string, RelationCap> | null,
+  note: string | null = null,
 ): Promise<Relation> {
   requireStr("relation id", rid);
   if (by !== null && (typeof by !== "string" || !pyStrip(by))) {
-    throw new ValidationError("certified_by must be a non-empty string");
+    throw new ValidationError("by must be a non-empty string", { field: "by" });
   }
   if (by !== null && hasSurrogate(by)) {
-    throw new ValidationError("certified_by cannot contain unpaired surrogate characters", { field: "by" });
+    throw new ValidationError("by cannot contain unpaired surrogate characters", { field: "by" });
+  }
+  if (note !== null && (typeof note !== "string" || !pyStrip(note))) {
+    throw new ValidationError("note must be a non-empty string", { field: "note" });
+  }
+  if (note !== null && hasControl(note, true)) {
+    throw new ValidationError("note cannot contain control or surrogate characters", { field: "note" });
   }
   let edge = await certifiable(runner, ns, rid);
   if (edge !== null) {
@@ -6571,8 +6615,8 @@ export async function certifyRelation(
   const rows: EdgeWrite[] = [];
   for (const row of shown === null ? [edge] : [edge, shown]) {
     const was = relationOf(row);
-    if (was.certified_by === by) continue;
-    row.props = { ...row.props, ...certifications(was, at, by) };
+    if (was.certified_by === by && (note === null || note === was.certifications.at(-1)!.note)) continue;
+    row.props = { ...row.props, ...certifications(was, at, by, note) };
     rows.push([row.type, row.from_id, row.to_id, row.props]);
   }
   if (rows.length) {
@@ -7974,6 +8018,50 @@ async function writtenByHand(
 }
 
 /**
+ * Keep every stored value of a decision written by hand over the ones a source states.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param sourceId (string): the source that states the decision.
+ * @param dec (ParsedDecisionTraceInput): the decision as the source states it.
+ * @param stored (DecisionTrace): the stored trace with the same id.
+ * @return ([ParsedDecisionTraceInput & { status: Status }, InsertWarning[]] | null): the decision to write, with a "stored_kept" warning when the source gives another value, or null when the stored one was not written by hand.
+ */
+export async function keepHandWritten(
+  runner: Runner,
+  ns: string,
+  sourceId: string,
+  dec: ParsedDecisionTraceInput,
+  stored: DecisionTrace,
+): Promise<[ParsedDecisionTraceInput & { status: Status }, InsertWarning[]] | null> {
+  const support = new Map([[stored.id, await nodesWhere(runner, ns, L_EVIDENCE, "target_id", [stored.id])]]);
+  if (!(await writtenByHand(runner, ns, [stored.id], support)).size) return null;
+  const steps = stored.steps.map((s) => s.relation_id);
+  const alternatives = dedupList(dec.alternative_entities);
+  const given: Array<[string, unknown, unknown]> = [
+    ["title", ids.normalizeText(dec.title), stored.title],
+    ["steps", dec.steps.length ? dec.steps : null, steps],
+    ["actor_entity", dec.actor_entity, stored.actor_entity],
+    ["summary", dec.summary, stored.summary],
+    ["rationale", dec.rationale, stored.rationale],
+    ["outcome_entity", dec.outcome_entity, stored.outcome_entity],
+    ["alternative_entities", alternatives.length ? alternatives : null, stored.alternative_entities],
+    ["status", dec.status, stored.status],
+    ["event_time", toIso(dec.event_time ?? null), toIso(stored.event_time)],
+  ];
+  const kept = given.filter(([, value, was]) => value != null && dumps(value) !== dumps(was)).map(([name]) => name);
+  const message = `decision ${stored.id} was written by hand, so it keeps its stored ${kept.join(", ")} over what source ${sourceId} states`;
+  const { title, actor_entity, summary, rationale, outcome_entity, alternative_entities, status, event_time } = stored;
+  return [
+    {
+      ...{ id: stored.id, title, steps, actor_entity, summary, rationale },
+      ...{ outcome_entity, alternative_entities, status, event_time },
+    },
+    kept.length ? [insertWarning("stored_kept", message)] : [],
+  ];
+}
+
+/**
  * The newest versions of the opposite stances the given preferences retired.
  *
  * @param runner (Runner): the graph runner.
@@ -8022,37 +8110,39 @@ export async function reinstateStances(
 }
 
 /**
- * Bring back the opposite stances some source-retired preferences had superseded that are still stated.
+ * Bring back the opposite stances some retired or deleted preferences had superseded that are still stated.
  *
- * One comes back as a new current revision that starts when the preference that superseded it was retired.
+ * One comes back as a new current revision that starts when the preference that superseded it was retired, or at its
+ * own start when that preference was deleted.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
- * @param retired (readonly EdgeRow[]): the edge rows of the preferences the source retired, read before.
+ * @param retired (readonly EdgeRow[]): the edge rows of the retired or deleted preferences, read before.
  * @param support ((ids: string[]) => Promise<[Map<string, Props[]>, (r: Props) => boolean]>): given ids, reads their evidence rows and whether a row still counts.
- * @param at (Date): when the preferences were retired.
+ * @param at (Date | null): when the preferences were retired, or null when they were deleted.
  * @param known (Date): the timestamp of the write.
+ * @return (string[]): the ids of the preferences that came back.
  */
 async function restoreStances(
   runner: Runner,
   ns: string,
   retired: readonly EdgeRow[],
   support: (ids: string[]) => Promise<[Map<string, Props[]>, (r: Props) => boolean]>,
-  at: Date,
+  at: Date | null,
   known: Date,
-): Promise<void> {
+): Promise<string[]> {
   const stale = await staleStances(runner, ns, retired);
-  if (!stale.length) return;
+  if (!stale.length) return [];
   const ids = stale.map((edge) => idOf(edge.props));
   const [rows, active] = await support(ids);
   const hand = await writtenByHand(runner, ns, ids, rows);
-  const retiredAt = new Map(retired.map((e) => [idOf(e.props), fromIso(e.props.invalidated_at) ?? at]));
+  const ends = new Map(at === null ? [] : retired.map((e) => [idOf(e.props), fromIso(e.props.invalidated_at) ?? at]));
   const restored: EdgeWrite[] = [];
   for (const edge of stale) {
     const pid = idOf(edge.props);
     if (!hand.has(pid) && !(rows.get(pid) ?? []).some(active)) continue;
     const start = effectiveTime(preferenceOf(edge));
-    const when = retiredAt.get(edge.props.invalidated_by as string) ?? at;
+    const when = ends.get(edge.props.invalidated_by as string) ?? start;
     const props = {
       ...edge.props,
       revision: revisionOf(edge) + 1,
@@ -8074,6 +8164,7 @@ async function restoreStances(
     );
     await runner.createEdges(ns, L_PROFILE, L_ENTITY, restored);
   }
+  return restored.map(([, , , props]) => idOf(props));
 }
 
 /**
@@ -8760,9 +8851,26 @@ export async function requirePreferenceIdentities(
 }
 
 /**
+ * Tell whether an unchanged statement of a preference its opposite stance retired makes it current again.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param pref (Preference): the retired preference.
+ * @param sourceId (string | null): the source of an undated statement written after the retirement, or null.
+ * @return (boolean): true when the source never stated it before, or the preference that retired it was deleted.
+ */
+async function standsAgain(runner: Runner, ns: string, pref: Preference, sourceId: string | null): Promise<boolean> {
+  if (sourceId !== null) {
+    const equals = { target_id: pref.id, source_id: sourceId };
+    if (!(await runner.matchNodes(ns, L_EVIDENCE, { equals, limit: 1 })).length) return true;
+  }
+  return pref.invalidated_by != null && !(await preferenceExists(runner, ns, pref.invalidated_by));
+}
+
+/**
  * Insert-semantics upsert of a preference: merge properties, versioning on change.
  *
- * A preference an interrupted update left with no current version is written again from its newest version. One an opposite stance retired stays retired unless the write changes it or names an event time after its retirement, one a replaced source retired is current again, and a reasserted one does not inherit the retired event time. One given a start a correction replaced keeps the corrected one (see correctPreference). With settle, a preference that becomes current settles with its opposite stance by effective time (see settlePreference).
+ * A preference an interrupted update left with no current version is written again from its newest version. One an opposite stance retired stays retired unless the write changes it, names an event time after its retirement, or, with settle, is an undated statement from a source that never stated it or finds the opposite stance deleted. One a replaced source retired is current again, and a reasserted one does not inherit the retired event time. One given a start a correction replaced keeps the corrected one (see correctPreference). With settle, a preference that becomes current settles with its opposite stance by effective time (see settlePreference).
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -8772,6 +8880,7 @@ export async function requirePreferenceIdentities(
  * @param warnings (InsertWarning[] | null): receives the stance and value warnings.
  * @param settle (boolean): retire the opposite stance and warn on other values; merges and unmerges turn it off.
  * @param returned (ReadonlySet<string>): the ids the source states again after its current text dropped them, which come back even when unchanged (see returnedTargets).
+ * @param sourceId (string | null): the source that states it, or null without one.
  * @return (Preference): the stored version, still retired when the write left a retired one unchanged.
  */
 export async function upsertPreference(
@@ -8783,6 +8892,7 @@ export async function upsertPreference(
   warnings: InsertWarning[] | null = null,
   settle = true,
   returned: ReadonlySet<string> = new Set(),
+  sourceId: string | null = null,
 ): Promise<Preference> {
   validateStrength(pref.strength);
   validateOwnId("preference", pref.id);
@@ -8826,12 +8936,14 @@ export async function upsertPreference(
     base.about_entity === aboutEntity &&
     deepEqual(base.properties, mergedProps);
   if (same && current !== null && toIso(current.event_time) === toIso(eventTime)) return current;
+  const undated = named === null && base?.invalidated_at != null && createdAt >= base.invalidated_at ? sourceId : null;
   if (
     same &&
     base.invalidated_at != null &&
     !(named === null && returned.has(pid)) &&
     !bySource(base.invalidated_by) &&
-    (named === null || named.getTime() <= base.invalidated_at.getTime())
+    (named === null || named.getTime() <= base.invalidated_at.getTime()) &&
+    !(settle && (await standsAgain(runner, ns, base, undated)))
   )
     return base;
   const ends = { value_entity: pref.value_entity, profile_id: profileId, stance: pref.stance };
@@ -8860,6 +8972,7 @@ export async function upsertPreference(
  * @param warnings (InsertWarning[] | null): receives the stance and value warnings.
  * @param settle (boolean): passed to upsertPreference, and drops inputs a later opposite stance overrides.
  * @param returned (ReadonlySet<string>): passed to upsertPreference.
+ * @param sourceId (string | null): passed to upsertPreference.
  * @return (Preference[]): each written input's stored version, in input order.
  */
 export async function upsertPreferences(
@@ -8871,6 +8984,7 @@ export async function upsertPreferences(
   warnings: InsertWarning[] | null = null,
   settle = true,
   returned: ReadonlySet<string> = new Set(),
+  sourceId: string | null = null,
 ): Promise<Preference[]> {
   const folded = new Map<string, ParsedPreferenceInput>();
   const order: string[] = [];
@@ -8897,7 +9011,10 @@ export async function upsertPreferences(
   const stored = new Map<string, Preference>();
   for (const [pid, pref] of folded) {
     if (settle && last.get(valueKey(pref)) !== pref.stance) continue;
-    stored.set(pid, await upsertPreference(runner, ns, pref, defaultEventTime, createdAt, warnings, settle, returned));
+    stored.set(
+      pid,
+      await upsertPreference(runner, ns, pref, defaultEventTime, createdAt, warnings, settle, returned, sourceId),
+    );
   }
   return order.filter((pid) => stored.has(pid)).map((pid) => stored.get(pid)!);
 }
@@ -9143,12 +9260,28 @@ export async function listPreferences(
   return (await runner.matchEdges(ns, { ...filter, skip: args.skip, limit: args.limit })).map(preferenceOf);
 }
 
+/**
+ * Delete a preference and all of its versions, and bring back the opposite stance it retired when still stated.
+ *
+ * The count leaves out a version an entity delete wrote only to drop a deleted about_entity.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param pid (string): the preference id.
+ * @return (DeleteResult): counts of what was removed.
+ */
 export async function deletePreference(runner: Runner, ns: string, pid: string): Promise<DeleteResult> {
   requireStr("preference id", pid);
   const versions = await typedEdgeVersions(runner, ns, pid, isPreferenceType);
   if (!versions.length) throw new NotFoundError("Preference", pid, undefined, { namespace: ns });
+  await runner.lockNode(ns, L_PROFILE, versions[0]!.from_id);
   await deleteEvidence(runner, ns, pid);
   await runner.deleteEdges(ns, pid);
+  const support = (ids: string[]) => sourceSupport(runner, ns, "", null, ids);
+  for (const back of await restoreStances(runner, ns, versions, support, null, now())) {
+    const pref = await getPreference(runner, ns, back);
+    if (pref !== null) await settlePreference(runner, ns, pref);
+  }
   return { ...NO_DELETES, warnings: [], deleted_preference_versions: authoredVersions(versions) };
 }
 
