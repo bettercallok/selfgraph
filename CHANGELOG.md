@@ -51,7 +51,6 @@ under Unreleased here.
 - **Python:** `--prop`, `--set`, and `--param` fail with `invalid_argument` on a number too large for a float, such as `1e400`, instead of storing it as text (#2014).
 - A list `Page` has a length and iterates over its items, so in Python an empty page is falsy. The `catalog` method of the SQLite, Kuzu, and Cypher stores returns counts by type instead of lists of type names (#2022).
 - `search -`, `retrieve -`, and `query -` read the query from stdin instead of using `-` as the query (#2014).
-- **Python:** `import selfgraph` and commands on SQLite or Kuzu no longer load the Neo4j driver (#2136).
 
 ### Fixed
 
