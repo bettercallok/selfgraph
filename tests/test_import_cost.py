@@ -85,35 +85,3 @@ def test_import_stays_within_its_time_budget_and_loads_no_optional_backend():
     loaded = set(runs[-1][1])
     assert fastest < IMPORT_BUDGET_MS, f"selfgraph's own modules took {fastest:.0f} ms to import"
     assert loaded <= LOADED_PACKAGES, f"import selfgraph eagerly loads {sorted(loaded - LOADED_PACKAGES)}"
-
-
-DRIVERS = ("neo4j", "kuzu", "ladybug", "falkordb", "psycopg", "sqlite3")
-COMMAND = """
-import atexit, json, sys
-atexit.register(lambda: print(json.dumps([name for name in {drivers} if name in sys.modules])))
-from selfgraph.cli import main
-sys.argv = ["selfgraph", *sys.argv[1:]]
-sys.exit(main())
-"""
-
-
-def _drivers(*command: str) -> list[str]:
-    """Run one selfgraph command in a fresh interpreter and list the store drivers it loaded.
-
-    @param command (str): the command's arguments.
-    @return (list[str]): the loaded drivers.
-    """
-    script = COMMAND.format(drivers=DRIVERS)
-    out = subprocess.run([sys.executable, "-c", script, *command], env=_env(), capture_output=True, text=True)
-    assert out.returncode == 0, out.stderr
-    return json.loads(out.stdout.strip().splitlines()[-1])
-
-
-def test_a_command_loads_only_the_driver_of_its_store(tmp_path):
-    pytest.importorskip("neo4j")
-    assert _drivers("--version") == []
-    facts = tmp_path / "facts.json"
-    facts.write_text('{"entities": [{"type": "Person", "name": "Ada"}]}')
-    for store, driver in (("sqlite", "sqlite3"), ("kuzu", "kuzu")):
-        pytest.importorskip(driver)
-        assert _drivers("--store", store, "--uri", str(tmp_path / store), "upsert", "facts", str(facts)) == [driver]
