@@ -1262,10 +1262,8 @@ class SQLiteStore(AutoCommitStore):
                 for i in range(0, len(ids), _BATCH):
                     batch = ids[i : i + _BATCH]
                     marks = _marks(batch)
-                    self._execute(
-                        f"DELETE FROM edges WHERE ns = ? AND (from_id IN ({marks}) OR to_id IN ({marks}))",
-                        [ns, *batch, *batch],
-                    )
+                    for end in ("from_id", "to_id"):
+                        self._execute(f"DELETE FROM edges WHERE ns = ? AND {end} IN ({marks})", [ns, *batch])
                     self._execute(f"DELETE FROM nodes WHERE ns = ? AND id IN ({marks})", [ns, *batch])
                     if self._termed:
                         self._drop_terms(ns, batch)
@@ -1491,9 +1489,12 @@ class SQLiteStore(AutoCommitStore):
         return docs(rows)
 
     async def delete_edges_touching_by_type(self, ns: str, label: str, id: str, type: str) -> None:
-        await self._write(
-            "DELETE FROM edges WHERE ns = ? AND etype = ? AND (from_id = ? OR to_id = ?)", (ns, type, id, id)
-        )
+        def delete() -> None:
+            with self._atomic():
+                for end in ("from_id", "to_id"):
+                    self._execute(f"DELETE FROM edges WHERE ns = ? AND etype = ? AND {end} = ?", (ns, type, id))
+
+        await self._off(delete)
 
 
 def _reset_after_fork() -> None:
