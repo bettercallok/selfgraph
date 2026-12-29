@@ -81,6 +81,9 @@ since only an LLM turns a summary into decisions and preferences.
 **Edited skill files are kept.** Install records a hash of each file in
 `.selfgraph-install.json`. On a rerun it keeps a file you changed and names it;
 `--force` overwrites it. A skill folder with no record is overwritten.
+In a project, install never replaces a file that a symlink leads to, unless it is
+one install wrote itself, and not with `--force` either. A cloned repository can
+point such a link at your own files. Linked folders still work.
 
 **The rest of an instructions file is kept.** The block sits between
 `<!-- >>> selfgraph memory >>> -->` and `<!-- <<< selfgraph memory <<< -->`, each on
