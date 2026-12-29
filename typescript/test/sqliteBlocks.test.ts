@@ -20,4 +20,7 @@ it.skipIf(!process.getBuiltinModule?.("node:sqlite"))("writes and keys many enti
   const counts = ["entity_keys", "entity_terms_v5", "entity_terms_v5_dirty"].map((table) => count(table)[0]!.n);
   expect(counts).toEqual([600, 600, 0]);
   expect((await g.entities.find("Company 299", { limit: 1 })).map((m) => m.entity.id)).toEqual(["company:company-299"]);
+  await g.insert.text("Ann works at Acme.", { source_id: "a.md" });
+  expect((await g.search("Acme")).hits).not.toEqual([]);
+  expect(internal.execute("PRAGMA wal_autocheckpoint")).toEqual([{ wal_autocheckpoint: 2048 }]);
 });
