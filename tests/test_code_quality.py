@@ -42,6 +42,7 @@ def test_resolution_quality(case):
 @pytest.mark.skipif(not KUZU, reason="builds a KuzuStore")
 def test_noop_batches_versions_without_evidence_churn(tmp_path, monkeypatch):
     """Check no-op work. @param tmp_path (Path): scratch. @param monkeypatch (Any): patcher. @return (None): nothing."""
+    pytest.importorskip("tree_sitter_python")
     import asyncio
     import re
 
