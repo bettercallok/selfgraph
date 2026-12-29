@@ -181,6 +181,16 @@ function suite(spec: StoreSpec): void {
     expect(await seeds(g, "owner")).toEqual(BOTH);
   });
 
+  it("does not seed from a relation type the walk leaves out", async () => {
+    const g = await link(open());
+    await g.entities.create("Bob", "Person");
+    await g.entities.create("Boat", "Item");
+    await g.relations.create("person:bob", "OWNS", "item:boat");
+    expect(await seeds(g, "WORKS_AT", { relation_types: ["OWNS"] })).toEqual([]);
+    expect(await seeds(g, "WORKS_AT", { relation_types: ["WORKS_AT"] })).toEqual(BOTH);
+    expect(await seeds(g, "who owns or works at", { relation_types: ["WORKS_AT"] })).toEqual(BOTH);
+  });
+
   it("lists the relation types of as_of reads once until a write", async () => {
     const g = await link(open());
     const spy = vi.spyOn(g.store, "matchEdges");

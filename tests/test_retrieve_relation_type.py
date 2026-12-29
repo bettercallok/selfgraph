@@ -86,6 +86,15 @@ def test_a_query_about_a_missing_entity_gains_no_relation_type_seeds():
     assert len(seeds(g, "who owns")) == 8
 
 
+def test_a_relation_type_the_walk_leaves_out_does_not_seed():
+    g = linked("by-type-followed", others=[("Bob", "Person"), ("Boat", "Item")])
+    run(g.relations.create("person:bob", "OWNS", "item:boat"))
+    both = ["person:ann", "company:acme"]
+    assert seeds(g, "WORKS_AT", relation_types=["OWNS"]) == []
+    assert seeds(g, "WORKS_AT", relation_types=["WORKS_AT"]) == both
+    assert seeds(g, "who owns or works at", relation_types=["WORKS_AT"]) == both
+
+
 def test_part_of_a_relation_type_matches_only_when_nothing_else_seeds():
     g = linked("by-type-part", "HAS_BILLING_OWNER")
     assert seeds(g, "owner") == ["person:ann", "company:acme"]
