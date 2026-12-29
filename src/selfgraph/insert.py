@@ -591,7 +591,6 @@ class Insert:
                 moves = await self._moves(given, sources, folder or "", path, sizes, rules, fresh)
             blank = [source_id for source_id, text in given if not text.strip()]
             held = await _held_sources(await self._c._reader(), ns, blank) if blank else set()
-            held = await _current_versions(await self._c._reader(), ns, blank) if blank else {}
             masked_texts: dict[str, str] = {}
             single: dict[str, dict] = {}
             for position, (source_id, text) in enumerate(given, 1):

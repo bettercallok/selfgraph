@@ -1507,7 +1507,6 @@ export class Insert {
       });
     const blank = given.filter((sourceId) => !pyStrip(ids.normalizeSourceText(sources[sourceId]!)));
     const held = blank.length ? await this.graph.read((store, ns) => heldSources(store, ns, blank)) : new Set();
-    const held = blank.length ? await this.graph.read((store, ns) => currentVersions(store, ns, blank)) : new Map();
     let digests = new Map<string, string>();
     let single = new Map<string, Props>();
     for (const [index, sourceId] of given.entries()) {
