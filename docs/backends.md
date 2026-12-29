@@ -36,6 +36,52 @@ HydraDBCloudStore("<database>", api_key="<api key>")
 Neo4j and Memgraph are tested on Bolt. The npm packages each store needs in
 TypeScript are listed in the [TypeScript README](https://github.com/hydra-db/selfgraph/blob/main/typescript/README.md).
 
+### What each store supports
+
+| Store | Kind | Raw Cypher | Opens read-only | All-or-nothing writes | Several writer processes | Python | TypeScript |
+|-------|------|------------|-----------------|-----------------------|--------------------------|--------|------------|
+| Neo4j | server | yes | yes | yes | yes | yes | yes |
+| Memgraph (`CypherStore`) | server | yes | yes | yes | yes | yes | yes |
+| FalkorDB | server | yes | yes | no | yes, one write at a time per graph | yes | yes |
+| HydraDB, local node or server | server | yes | no | no | yes, one write at a time per database | yes | yes |
+| Hosted HydraDB | hosted | yes, FalkorDB dialect | no | no | yes, one write at a time per database | yes | yes |
+| Kuzu | embedded | yes, Kuzu dialect | yes | no | no, one writing process per file | yes | yes |
+| LadybugDB | embedded | yes, Kuzu dialect | yes | no | no, one writing process per file | yes, Python 3.11+ | yes |
+| SQLite | embedded | no | yes | yes | yes, one write at a time per file | yes | yes, Node 22.13+ |
+| Postgres tables | server | no | always | no writes | no writes | yes | yes |
+
+- **Raw Cypher** is [`run_cypher`](#raw-cypher). Its dialect follows the store.
+- **Opens read-only** means the `read_only` setting opens the store so that every
+  write raises `read_only_store`. On a store without it, the MCP
+  [read-only mode](mcp.md#read-only-mode) still serves only the read tools.
+- **All-or-nothing writes** means a failed batch rolls back as one unit. The
+  others commit each statement, and running the same insert again completes it
+  ([concurrency](#concurrency)).
+- **Several writer processes** means separate processes, or machines, can write
+  the same graph at once ([concurrency](#concurrency)).
+
+### Running a server store
+
+Each of these starts a server for local testing. CI tests Neo4j 5.26, HydraDB
+0.6.0, and the latest Memgraph and FalkorDB images.
+
+```bash
+# Neo4j 5.26: --store neo4j --uri bolt://localhost:7687 --auth neo4j:<password>
+docker run -d --name neo4j -p 7687:7687 -e NEO4J_AUTH=neo4j/<password> neo4j:5.26
+
+# Memgraph: --store memgraph --uri bolt://localhost:7688
+docker run -d --name memgraph -p 7688:7687 memgraph/memgraph:latest
+
+# FalkorDB: --store falkordb --uri localhost:6379
+docker run -d --name falkordb -p 6379:6379 falkordb/falkordb:latest
+```
+
+For HydraDB, see [the local HydraDB node](#the-local-hydradb-node), which
+SelfGraph starts for you, and [Run HydraDB locally](quickstart.md#run-hydradb-locally).
+In production, give the server a real password, keep its port off the public
+network, and back it up with the server's own tools or
+[`selfgraph export snapshot`](exports.md#snapshot-backup-and-restore).
+
 `SelfGraph.close()`, or leaving `async with`, closes the store you passed in
 once no other open `SelfGraph` uses it. Several graphs, one per namespace, can
 share one store; it stays open until the last of them closes. A closed store
@@ -216,6 +262,19 @@ same ids and records as every other store.
   node table note each entity any writer adds, changes, or deletes, older
   releases included, and the next `check_answerable` updates their rows first.
   A read-only file with such notes pending reads every entity.
+- A word index (`passage_chunks_v1`, `passage_words_v1`, `passage_orders_v1`)
+  holds the word stems of each chunk, so `search` without `as_of` reads only the
+  words a question uses instead of every chunk. The ranking is the same as a
+  full read. Each stem is kept as a salted number, not as a readable word.
+  Triggers note each chunk any writer adds, changes, or deletes, and the next
+  `search` indexes those first, 500 chunks per transaction. Writes of the same
+  process run between the batches of the chunks that waited when the read began.
+  They then wait for one last turn, which adds the chunks written meanwhile.
+  Another process can write between any two batches. The first read after a
+  large load, or on a file made before the index existed, takes longer: about a
+  minute for 25,000 chunks. A read-only file without the index, or with such
+  notes pending, reads every chunk. The index adds about 18% to the file.
+  Deleting a chunk takes its words out in the same transaction.
 - The file does not shrink after `maintenance.prune`, `drop_namespace`, or
   `sources.erase`: SQLite keeps the freed pages and reuses them for later
   writes. To give the space back, close every graph and process that has the

@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { statSync } from "node:fs";
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
-import { isIPv4, isIPv6 } from "node:net";
+import { isIPv6 } from "node:net";
 import { z } from "zod";
 import { releaseStore } from "./access.js";
 import { CHUNKINGS } from "./chunking.js";
@@ -61,6 +61,7 @@ import {
   currentRelation,
   type GraphSettings,
   globPattern,
+  isLoopback,
   maintain,
   namespaceListing,
   namingVariable,
@@ -70,6 +71,7 @@ import {
   SYNC_GLOBS,
   scanFolder,
   scheduledPrune,
+  scipFiles,
   settingsFromEnv,
   surfaced,
   switchSetting,
@@ -127,6 +129,18 @@ const LEADING_BLANK = new RegExp(`^[${PY_WS_CLASS}\\x00]+`, "u");
  */
 function maskCypherNames(query: string): string {
   return query.replace(MAP_KEY, "$1$2").replace(PROP_OR_LABEL, " ");
+}
+
+/**
+ * Reject a Cypher statement that is not a single read, as run_cypher and query --read-only do.
+ *
+ * @param query (string): the raw Cypher statement.
+ * @param surface (string): what refuses it, such as run_cypher, for the message.
+ */
+export function requireRead(query: string, surface: string): void {
+  if (isBlockedQuery(query)) {
+    throw new ValidationError(lexicalProblem(query) ?? `${surface} ${READ_ONLY_RULE}`, { code: "read_only_query" });
+  }
 }
 
 /**
@@ -560,8 +574,8 @@ function present<A extends Record<string, unknown>, K extends keyof A & string>(
 }
 
 const MIN_TOKEN = 16;
-const READ_ONLY_MESSAGE =
-  "run_cypher is read-only: it runs a single read that begins with MATCH, OPTIONAL MATCH, WITH, " +
+const READ_ONLY_RULE =
+  "is read-only: it runs a single read that begins with MATCH, OPTIONAL MATCH, WITH, " +
   "UNWIND, RETURN, EXPLAIN, or PROFILE and contains no write, schema, transaction, or I/O " +
   "clause (CREATE, INSERT, MERGE, SET, DELETE, DETACH, REMOVE, DROP, ALTER, RENAME, TRUNCATE, FOREACH, " +
   "CALL, LOAD, COPY, IMPORT, EXPORT, INSTALL, UNINSTALL, ATTACH, USE, COMMENT, GRANT, REVOKE, DENY, and " +
@@ -864,14 +878,24 @@ export const TOOLS: Tool[] = [
       "server allows it, remote git URLs, and ref selects the branch, tag or commit to fetch for a remote root; nothing outside the working " +
       "directory is read, and the project is never run or built. Unchanged files cost no write. languages limits " +
       "the run to these language ids. remove_missing retires the files indexed before that this run did not index, " +
-      "except the ones skipped for their language or grammar. " +
+      "except the ones skipped for their language or grammar. scip names SCIP index files a compiler-based indexer " +
+      "already wrote for the project; the calls they settle link with resolution scip. " +
       "Returns counts by status, the files that changed, and the skipped files and notices.",
-    input: { ref: z.string().nullish(), paths: optList, languages: optList, remove_missing: z.boolean().default(true) },
+    input: {
+      ref: z.string().nullish(),
+      paths: optList,
+      languages: optList,
+      remove_missing: z.boolean().default(true),
+      scip: optList,
+    },
     run: async (g, a) => {
       const allowed = switchSetting((settings ?? settingsFromEnv()).allow_remote_code, "allow_remote_code");
       const roots = codeRoots(a.paths, "index_code", allowed);
+      const scip = (await scipFiles(a.scip)) as never;
       return codeSummary(
-        surfaced(await g.code.index(roots, { languages: a.languages, remove_missing: a.remove_missing, ref: a.ref })),
+        surfaced(
+          await g.code.index(roots, { languages: a.languages, remove_missing: a.remove_missing, ref: a.ref, scip }),
+        ),
       );
     },
   }),
@@ -934,7 +958,9 @@ export const TOOLS: Tool[] = [
       "reached from its class. " +
       "types follows these relation types instead. max_depth bounds the hops (default: until nothing " +
       "new is reached). reached lists {entity, distance, via}, nearest first, then by id, where via is the relation " +
-      "that first reached it; truncated is true when limit cut the list. as_of and known_at read the graph at a time, " +
+      "that first reached it; truncated is true when limit cut the list. notices says when the start is a file or not " +
+      "code and nothing was reached, when it is no longer in the code, and how many calls named like it were not " +
+      "resolved. as_of and known_at read the graph at a time, " +
       "as in retrieve. Instead of entity_id, changes takes unified diff text, such as git diff prints, or each path's " +
       "changed [start, end] line ranges: changed lists the innermost declarations they touch, or the file when none " +
       "does, reached what reaches any of them, deleted the ids of the declarations the diff removed, and notices each " +
@@ -1516,9 +1542,7 @@ export const TOOLS: Tool[] = [
     input: { query: str, params: optObj },
     run: async (g, a) => {
       checkCypherLimits(a.query);
-      if (isBlockedQuery(a.query)) {
-        throw new ValidationError(lexicalProblem(a.query) ?? READ_ONLY_MESSAGE, { code: "read_only_query" });
-      }
+      requireRead(a.query, "run_cypher");
       return checkedCypher(g, a.query, bindParams(a.query, a.params));
     },
   }),
@@ -2529,19 +2553,6 @@ export async function runStdio(value: GraphSettings | null = null, options: Main
 }
 
 /**
- * Whether a host name or address names this machine: localhost, an address in 127.0.0.0/8, or ::1.
- *
- * @param name (string | undefined): the name, with or without IPv6 brackets.
- * @return (boolean): true for a loopback name.
- */
-function isLoopback(name: string | undefined): boolean {
-  const host = (name ?? "").toLowerCase().replace(/^\[/, "").replace(/\]$/, "");
-  if (host === "localhost") return true;
-  if (isIPv4(host)) return host.startsWith("127.");
-  return isIPv6(host) && !host.includes("%") && new URL(`http://[${host}]`).hostname === "[::1]";
-}
-
-/**
  * The host part of a Host header, without its port.
  *
  * @param value (string): the header value, such as 127.0.0.1:8765 or [::1]:8765.
@@ -2790,7 +2801,7 @@ export async function runHttp(
     }) => HttpTransport;
   }>(
     "@modelcontextprotocol/sdk/server/streamableHttp.js",
-    "the MCP server needs '@modelcontextprotocol/sdk'",
+    "the MCP server needs '@modelcontextprotocol/sdk'; npm install @modelcontextprotocol/sdk",
     SelfGraphError,
   );
   await configure(checked);

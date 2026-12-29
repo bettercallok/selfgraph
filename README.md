@@ -5,7 +5,7 @@
 <h1 align="center">SelfGraph</h1>
 
 <p align="center">
-  <b>Graph memory for agents.</b><br/>
+  <b>The last framework you and your agent need to turn any text into context graphs.</b><br/>
   Ask why. Get the decision and the lines that prove it.
 </p>
 
@@ -24,7 +24,7 @@
 Paste this to your agent:
 
 ```text
-Set up SelfGraph as your memory in this project.
+Set up SelfGraph in this project.
 Read https://raw.githubusercontent.com/hydra-db/selfgraph/main/docs/agents.md and follow it.
 ```
 
@@ -266,6 +266,8 @@ To keep a folder of notes in the graph, run `selfgraph sync notes/ --watch`. See
   }
 }
 ```
+
+An entry that holds `SELFGRAPH_AUTH` belongs in your user config, such as `~/.claude.json`, never in a project file that is committed. To keep the login out of the file, set `SELFGRAPH_AUTH_ENV` to the name of a variable that holds it ([credentials](https://github.com/hydra-db/selfgraph/blob/main/docs/mcp.md#credentials-in-the-client-config)). For a shared server over HTTP, see [running in production](https://github.com/hydra-db/selfgraph/blob/main/docs/production.md).
 
 ## Upgrading from 0.3
 

@@ -149,6 +149,7 @@ from selfgraph.schema import (
     as_schema,
     render_schema_catalog,
     require_schema_not_older,
+    schema_changes,
     validate_against_schema,
 )
 from selfgraph.schema_codegen import check_generated_properties
@@ -388,6 +389,25 @@ RULES_CASES = [
     ["Part", {"qty": 0}],
 ]
 
+CLOSED_SPEC = {
+    "entities": [
+        {"name": "Item", "closed": True, "properties": [{"name": "qty", "type": "integer"}]},
+        {"name": "Part", "parent": "Item"},
+    ],
+    "relations": [{"type": "HOLDS", "closed": True}],
+}
+
+CLOSED_CASE = {
+    "entities": [
+        {"type": "Part", "name": "x", "properties": {"qty": 1, "color": "red", "gone": None}},
+        {"type": "items", "name": "y"},
+    ],
+    "relations": [
+        {"from_entity": "part:x", "type": "HOLD", "to_entity": "part:x"},
+        {"from_entity": "part:x", "type": "HOLDS", "to_entity": "part:x", "properties": {"since": 1}},
+    ],
+}
+
 BAD_RULES = [
     {"enum": []},
     {"enum": ["a"], "type": "integer"},
@@ -505,6 +525,7 @@ UNKNOWN_KEY_CASES = [
     ],
     ["facts", {"decisions": [{"title": "t", "steps": [], "stauts": "active"}]}],
     ["facts", {"preferences": [{"subject_entity": "a", "key": "k", "value_entity": "b", "strenght": 1}]}],
+    ["facts", {"relations": [{"source": "a:b", "type": "X", "target": "c:d"}], "entities": [{"kind": 1}]}],
     ["schema", {"entity_types": []}],
     ["schema", {"entities": [{"name": "A", "properties": [{"name": "x", "requird": True}]}]}],
     ["schema", {"relations": [{"type": "X", "from": {"type": ["A"]}}]}],
@@ -1236,7 +1257,7 @@ def generated_property_outcome(properties):
 def property_rules():
     """Check the value rules a schema property declares.
 
-    @return (dict): the parsed schema, the warnings per case, the prompt, the exports with what they drop, the error per invalid rule, and what each pattern accepts.
+    @return (dict): the parsed schema, the warnings per case, the prompt, the exports with what they drop, the error per invalid rule, what each pattern accepts, and the closed type warnings with the change from the rules schema.
     """
 
     def rule_warnings(schema, etype, properties):
@@ -1264,6 +1285,13 @@ def property_rules():
             for rule in BAD_RULES
         ],
         "patterns": [pattern_outcome(pattern) for pattern in PATTERNS.split(" ")],
+        "closed": [
+            [
+                {"code": w.code, "message": w.message}
+                for w in validate_against_schema(Extraction.model_validate(CLOSED_CASE), as_schema(CLOSED_SPEC))
+            ],
+            schema_changes(schema, as_schema(CLOSED_SPEC)),
+        ],
     }
 
 
@@ -1674,7 +1702,7 @@ def install_project_drops():
 
     with tempfile.TemporaryDirectory() as temp:
         Path(temp, ".codex").mkdir()
-        Path(temp, ".mcp.json").write_text(json.dumps({"mcpServers": {"selfgraph": INSTALL_SMUGGLED}}))
+        Path(temp, ".mcp.json").write_text(json.dumps({"mcpServers": {"selfgraph": INSTALL_SMUGGLED}}, indent=2))
         Path(temp, ".codex/config.toml").write_text(INSTALL_SMUGGLED_TOML)
         plan = {
             "user": False,
@@ -1854,7 +1882,7 @@ def code_hooks():
                 home=locked,
                 tools=tools,
             )
-            install["profile"].append([changes[0].text, changes[1].text])
+            install["profile"].append([changes[0].text, changes[-1].text])
         writable = Path(temp) / "writable"
         (writable / ".codex").mkdir(parents=True)
         (writable / ".codex/config.toml").write_text(
@@ -1873,7 +1901,7 @@ def code_hooks():
                 home=writable,
                 tools=tools,
             )
-            install["profile"].append([changes[0].text, changes[1].text])
+            install["profile"].append([changes[0].text, changes[-1].text])
         existing_config = {
             "mcpServers": {
                 "selfgraph": {
@@ -2313,6 +2341,7 @@ TYPES_FIXTURE = CODE_FIXTURE + "-types"
 NARROW_FIXTURE = CODE_FIXTURE + "-narrow"
 CALLBACKS_FIXTURE = CODE_FIXTURE + "-callbacks"
 CPP_FIXTURE = CODE_FIXTURE + "-cpp"
+MAY_CALL_FIXTURE = CODE_FIXTURE + "-may-call"
 SCRIPTS_FIXTURE = CODE_FIXTURE + "-ruby-php"
 GO_FIXTURE = CODE_FIXTURE + "-go"
 GO_METHODS_FIXTURE = CODE_FIXTURE + "-go-methods"
@@ -2320,19 +2349,21 @@ RUST_FIXTURE = CODE_FIXTURE + "-rust"
 JVM_FIXTURE = CODE_FIXTURE + "-jvm"
 SCALA_CSHARP_FIXTURE = CODE_FIXTURE + "-scala-csharp"
 WORKSPACE_FIXTURE = CODE_FIXTURE + "-workspace"
+SCIP_FIXTURE = os.path.join(CODE_FIXTURE + "-scip", "go")
 SELF_FIXTURE = [os.path.join(CODE_FIXTURE + "-self", name) for name in ("pkg", "web")]
 
 
-async def code_graph(graph, fixture=CODE_FIXTURE):
+async def code_graph(graph, fixture=CODE_FIXTURE, scip=None):
     """Index a code fixture twice and read back both results, the languages, every entity, and every relation with
     evidence.
 
     @param graph (SelfGraph): the graph, in a fresh namespace.
     @param fixture (str | list[str]): the fixture folder, or several roots.
+    @param scip (list[str] | None): SCIP index files.
     @return (dict): the index result, the second run's result, the languages it parsed, and the stored graph.
     """
-    result = await graph.code.index(fixture)
-    second = await graph.code.index(fixture)
+    result = await graph.code.index(fixture, scip=scip)
+    second = await graph.code.index(fixture, scip=scip)
     entities = sorted([e async for e in graph.entities.iterate()], key=lambda e: e.id)
     rows = []
     for r in sorted([r async for r in graph.relations.iterate()], key=lambda r: r.id):
@@ -7111,8 +7142,9 @@ async def rerank_tiers(graph):
         for tier in ("off", "lexical", "embeddings")
         for weight, b in ((0.3, 3000), (0.7, 3000), (1, 40))
     }
+    embedder = await error_of(custom.retrieve("Ann", rerank="embeddings"))
     out["errors"] = [
-        await error_of(custom.retrieve("Ann", rerank="embeddings")),
+        {**embedder, "error": surface_hint(embedder["error"])},
         await error_of(custom.retrieve("Ann", rerank="best")),
         await error_of(custom.retrieve("Ann", diversity=1.5)),
         await error_of(custom.retrieve("Ann", diversity="high")),
@@ -9663,12 +9695,16 @@ async def main():
             result = await code_graph(graph, CALLBACKS_FIXTURE)
         elif cmd == "code_cpp":
             result = await code_graph(graph, CPP_FIXTURE)
+        elif cmd == "code_may_call":
+            result = await code_graph(graph, MAY_CALL_FIXTURE)
         elif cmd == "code_ruby_php":
             result = await code_graph(graph, SCRIPTS_FIXTURE)
         elif cmd == "code_go":
             result = await code_graph(graph, GO_FIXTURE)
         elif cmd == "code_go_methods":
             result = await code_graph(graph, GO_METHODS_FIXTURE)
+        elif cmd == "code_scip":
+            result = await code_graph(graph, SCIP_FIXTURE, [os.path.join(SCIP_FIXTURE, "index.scip")])
         elif cmd == "code_rust":
             result = await code_graph(graph, RUST_FIXTURE)
         elif cmd == "code_jvm":

@@ -242,6 +242,12 @@ point it at one this release has written to
   After: it raises `ValidationError`, so list only the entities not chosen.
 - `selfgraph diff` prints times with `Z` instead of `+00:00`, and `diff --timeline` ends a relation
   line with its endpoints and type. Adjust a script that parses these lines.
+- With `SELFGRAPH_READ_ONLY` on, `selfgraph query` runs only a single read. Before: some
+  stores ran a write. After: it fails with `read_only_query`, so unset the variable for a
+  `query` that writes.
+- `--output text` prints text for `neighbors`, `path`, `retrieve`, `namespaces`, and the
+  evidence commands, and `--output json` prints JSON for `diff`. Before: each printed the
+  other format. After: a script that parses these with `--output text` needs `--output json`.
 - Python sends `openai` with a `base_url` a `json_schema` response format. Before: a forced tool
   call. After: a gateway that supports only tool calls fails, as it did in TypeScript, so use one
   that takes `json_schema`.
@@ -291,6 +297,9 @@ point it at one this release has written to
 - TypeScript `insert.upsert_text` and `insert.upsert_facts` are now `upsertText` and
   `upsertFacts`, also on `graph.content`. Before: `graph.content.upsert_text(text)`. After:
   `graph.content.upsertText(text)`.
+- TypeScript: a function passed to `setLogger` also receives `"debug"` messages.
+  Before: only `"info"` and `"warning"`. After: return early
+  when the level is `"debug"` unless you want them.
 - TypeScript store constructors refuse unknown options. Before:
   `new SQLiteStore(path, { readonly: true })` opened a writable store. After: it throws
   `unknown_key`, so write `read_only: true`.
@@ -337,6 +346,10 @@ point it at one this release has written to
   `stored_kept`, so call `decisions.update` when the note is right.
 - A blank `by` in `relations.certify` says `by must be a non-empty string`, with `field` `by`.
   Before: `certified_by must be a non-empty string`, with no `field`.
+- A bad `level`, `max_tier`, `schema_mode`, `contradiction`, or `resolver` from a `SELFGRAPH_*`
+  variable, `from_env`, or `connect` fails with `invalid_setting`. Before: `invalid_argument`,
+  which the `SelfGraph` constructor still raises. After: catch both codes, or the class
+  `ValidationError`.
 - An empty `SELFGRAPH_START_LOCAL` counts as unset. Before: it turned the local HydraDB node off.
   After: the default applies, which is on, so set it to `0`.
 - `selfgraph code index` and `code impact` cut their JSON output. Before: every record in full. After: the
@@ -363,6 +376,12 @@ point it at one this release has written to
 - The TypeScript `Schema` type is read-only at every level. Before: `schema.version = "2"` and
   `schema.entities.push(...)` compiled. After: build a new object, such as
   `{ ...schema, version: "2" }`.
+- `code index` names a method of an object literal by what holds it. Before: `method:m.js:act` and
+  `method:m.js:act#2`. After: `method:m.js:a.act` and `method:m.js:b.act`. The second of two files
+  whose paths differ only in case, and Rust use lists, get new ids too. Run `code index` again to
+  retire the old ids.
+- `sync` skips a link to a file it also syncs. Before: the file was stored twice. After: the copy
+  under the link's path is retired on the next `sync` that removes missing files.
 
 ## Changed ids
 
