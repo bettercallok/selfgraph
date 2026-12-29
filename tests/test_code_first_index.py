@@ -1,6 +1,7 @@
 import asyncio
 import collections
 import json
+import os
 import re
 import subprocess
 import sys
@@ -9,6 +10,7 @@ from pathlib import Path
 import pytest
 from helpers import KUZU, SQLITE, EmbeddedStore
 
+import selfgraph
 from selfgraph import SelfGraph, StoreError, _ops, _serde
 from selfgraph._serde import L_ENTITY, L_EVIDENCE, L_SOURCE, L_WRITE_GENERATION
 from selfgraph.ids import source_node_id
@@ -225,7 +227,9 @@ def test_a_killed_index_leaves_each_file_complete_or_absent(tmp_path, root, poin
     kind = "SQLiteStore" if SQLITE else EmbeddedStore.__name__
     path = tmp_path / "killed"
     command = [sys.executable, "-c", KILL.format(store=kind), str(point), str(path), str(root)]
-    assert subprocess.run(command, capture_output=True, check=False).returncode == -9
+    paths = [str(Path(selfgraph.__file__).parents[1]), os.environ.get("PYTHONPATH", "")]
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, paths))}
+    assert subprocess.run(command, capture_output=True, check=False, env=env).returncode == -9
     clean = asyncio.run(clean_index(tmp_path / "clean", root))
     before = asyncio.run(finish(path, root, clean))
     assert set(before.values()) <= {"complete", "absent"}
