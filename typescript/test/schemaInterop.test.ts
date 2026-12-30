@@ -344,14 +344,19 @@ describe("Neo4j graph schema interop", () => {
 const OSSIE = JSON.parse(readFileSync(new URL("../../tests/fixtures/ossie.json", import.meta.url), "utf8"));
 
 describe("Ossie import", () => {
-  it.each(["round_trip", "built_in_names", "json_names"])("is the inverse of the export for %s", (name) => {
+  it.each(["round_trip", "built_in_names"])("is the inverse of the export for %s", (name) => {
     const schema = Schema.parse(OSSIE[name]);
     expect(fromOssie(toOssie(schema))).toEqual({ schema, warnings: [] });
   });
 
-  it("reads a foreign Json value type by what it extends", () => {
-    const { schema, warnings } = fromOssie(OSSIE.foreign_json);
-    expect(schema.entities[0]!.properties[0]!.type).toBe("integer");
+  it("keeps json next to an entity type called Json", () => {
+    const schema = Schema.parse(OSSIE.json_names);
+    expect(fromOssie(toOssie(schema))).toEqual({ schema, warnings: [] });
+  });
+
+  it("finds the exported json type by its contents, not its name", () => {
+    const { schema, warnings } = fromOssie(OSSIE.two_json_types);
+    expect(schema.entities[0]!.properties.map((prop) => prop.type)).toEqual(["integer", "json"]);
     expect(warnings).toEqual(["value type Json: read as integer"]);
   });
 

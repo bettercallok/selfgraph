@@ -43,11 +43,13 @@
     ],
     "relations": [{"type": "HAS_META", "from": {"types": ["Person"]}, "to": {"types": ["Json"]}}]
   },
-  "foreign_json": {"concepts": [
+  "two_json_types": {"concepts": [
     {"name": "Person", "type": "EntityType", "relationships": [
-      {"name": "age", "roles": [{"concept": "Json"}], "multiplicity": "ManyToOne"}
+      {"name": "age", "roles": [{"concept": "Json"}], "multiplicity": "ManyToOne"},
+      {"name": "meta", "roles": [{"concept": "Json_"}], "multiplicity": "ManyToOne"}
     ]},
-    {"name": "Json", "type": "ValueType", "extends": ["Integer"]}
+    {"name": "Json", "type": "ValueType", "extends": ["Integer"]},
+    {"name": "Json_", "type": "ValueType", "description": "A SelfGraph json property value.", "extends": ["String"]}
   ]},
   "joins": {"concepts": [
       {"name": "Agent", "type": "EntityType", "relationships": [
