@@ -1226,5 +1226,21 @@ def test_2238_only_a_stopped_edit_counts_as_one_among_texts_added_to_a_source(mo
     assert ("LIKES", "thing:tea") not in current()
 
 
+@pytest.mark.skipif(not AUTO_COMMIT, reason="only an auto-commit store keeps the writes before a cut")
+def test_2238_a_stopped_save_without_facts_is_cleared_and_a_finished_one_is_kept(monkeypatch):
+    g = fresh_graph("sync-later", extractor=CountingExtractor())
+    options = {"source_id": "a.md", "replace_source": True}
+    run(g.insert.text("ann KNOWS bob", **options))
+    with monkeypatch.context() as patch, pytest.raises(ConnectionError):
+        patch.setattr(_ops, "replace_source", _lost)
+        run(g.insert.text("ann LIKES tea", facts="later", **options))
+    run(g.insert.text("ann KNOWS bob", **options))
+    assert [h.passage.text for h in run(g.search("ann", kinds=["passage"])).hits] == ["ann KNOWS bob"]
+    run(g.insert.text("ann LIKES tea", facts="later", **options))
+    with cut_store_write(g, monkeypatch) as writes:
+        run(g.insert.text("ann LIKES tea", facts="later", **options))
+    assert writes == [] and [w.source_id for w in run(g.insert.waiting())] == ["a.md"]
+
+
 async def _lost(*args, **kwargs):
     raise ConnectionError("connection lost")

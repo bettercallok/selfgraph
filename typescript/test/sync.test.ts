@@ -225,6 +225,26 @@ function suite(spec: StoreSpec): void {
     expect(await current()).not.toContain("LIKES thing:tea");
   });
 
+  it.skipIf(spec.transactional)("2238 clears a stopped save without facts and keeps a finished one", async () => {
+    const g = open({ extractor: countingExtractor() });
+    const options = { source_id: "a.md", replace_source: true };
+    const later = { ...options, facts: "later" } as const;
+    await g.insert.text("ann KNOWS bob", options);
+    failing.op = "replaceSource";
+    try {
+      await expect(g.insert.text("ann LIKES tea", later)).rejects.toThrow("crash mid-write");
+    } finally {
+      failing.op = null;
+    }
+    await g.insert.text("ann KNOWS bob", options);
+    const { hits } = await g.search("ann", { kinds: ["passage"] });
+    expect(hits.map((h) => h.passage!.text)).toEqual(["ann KNOWS bob"]);
+    await g.insert.text("ann LIKES tea", later);
+    const writes = await countStoreWrites(g, null, async () => void (await g.insert.text("ann LIKES tea", later)));
+    expect(writes).toEqual([]);
+    expect((await g.insert.waiting()).map((w) => w.source_id)).toEqual(["a.md"]);
+  });
+
   it("extracts and writes nothing on a second sync of the same text", async () => {
     const counter = countingExtractor();
     const g = open({ extractor: counter });
