@@ -2137,6 +2137,7 @@ class SelfGraph:
         replace_source: bool = False,
         placeholders: bool = False,
         restated: bool = False,
+        generated: bool = False,
         chunking: Chunking = "tokens",
         fingerprint: str | None = None,
         held: frozenset[str] | None = None,
@@ -2165,6 +2166,8 @@ class SelfGraph:
         @param placeholders (bool): store a placeholder for each entity reference the graph does not hold yet.
         @param restated (bool): set by a writer that restates the whole source, so when the text's version is already
             stored replace_source retires what it no longer yields.
+        @param generated (bool): the caller built the facts with canonical ids for this call alone and reads only the
+            diff and warnings, so the facts are not copied and the result may leave out the records.
         @param chunking (Chunking): how the source text is split into chunks, "tokens" or "markdown".
         @param fingerprint (str | None): the extraction settings that produced the facts, stored on the source version.
         @param held (frozenset[str] | None): the lowercased names an item dropped from extraction named, whose facts an
@@ -2210,6 +2213,7 @@ class SelfGraph:
                 facts,
                 rewrite=partial(canonicalize_stored_types, tx, ns, schema=active_schema),
                 placeholders=missing,
+                owned=generated,
             )
             canonical, outdated, start = await _ops.keep_newer(tx, ns, canonical, default_event_time, caps)
             resolution = None
@@ -2318,6 +2322,7 @@ class SelfGraph:
                 else {eid: [list(s)] * len(stating) for eid, s in resolution.entity_via.items()},
                 marks=await candidate_marks(tx, ns, resolution) if resolution and source_id is not None else None,
                 sourced=source_id is not None,
+                first=fresh and generated,
                 exported_at=facts.exported_at,
             )
             report(0)
@@ -2344,6 +2349,7 @@ class SelfGraph:
                 warnings=found,
                 via=None if resolution is None else [[resolution.statements(rel)] * len(ev) for rel, ev in items],
                 returned=returned,
+                first=fresh and generated,
             )
             if judgment is not None:
                 found.extend(await judgment(created_at))
@@ -2478,8 +2484,8 @@ class SelfGraph:
                 await link_version(tx, ns, source_id, source_version, fingerprint, incomplete or withheld, fields)
             _log.debug(
                 "inserted %d entities, %d relations, %d preferences, %d decisions (source=%s)",
-                len(entities),
-                len(relations),
+                len(resolved.entities),
+                len(resolved.relations),
                 len(preferences),
                 len(decisions),
                 source_id,

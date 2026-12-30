@@ -1386,6 +1386,7 @@ async def _plan_evidence(
     values: Sequence[Mapping[str, Any]] | None = None,
     stored_props: Mapping[str, Any] | Callable[[], Awaitable[Mapping[str, Any]]] | None = None,
     moving: bool = False,
+    first: bool = False,
 ) -> tuple[list[tuple[str, dict]], dict[str, int]]:
     """Find which evidence records are not stored yet and how many distinct sources each target then holds.
 
@@ -1419,6 +1420,7 @@ async def _plan_evidence(
         reads them, called only when a target has no evidence.
     @param moving (bool): the records already back another target, as in a merge, so one from a replaced source version
         does not count.
+    @param first (bool): the records' source has no stored evidence, so none of them is looked up.
     @return (tuple[list[tuple[str, dict]], dict[str, int]]): the records to write, and the source count of each target
         that gains a source or the record of a hand write, since a retired relation it states again keeps an old one.
     """
@@ -1430,9 +1432,9 @@ async def _plan_evidence(
         )
         pending.setdefault(evid, (target, ev, {}))[2].update(dict.fromkeys([DIRECT] if via is None else via[i]))
         if values is not None:
-            gave[evid] = _add_values(gave.get(evid, {}), values[i])
+            gave[evid] = _add_values(gave[evid], values[i]) if evid in gave else dict(values[i])
     known = [evid for evid, (target, *_) in pending.items() if target not in new_targets]
-    stored = await _nodes_by_id(runner, ns, L_EVIDENCE, known)
+    stored = {} if first else await _nodes_by_id(runner, ns, L_EVIDENCE, known)
     unstored = [evid for evid in known if evid not in stored or is_hand(stored[evid])]
     sources_of: dict[str, set[str]] = {}
     unread: dict[str, int] = {}
@@ -1833,6 +1835,7 @@ async def validate_facts(
     facts: Extraction,
     rewrite: Callable[[Extraction], Awaitable[Extraction]] | None = None,
     placeholders: list[str] | None = None,
+    owned: bool = False,
 ) -> Extraction:
     """Check every reference in facts before any write so a bad reference fails atomically.
 
@@ -1847,6 +1850,7 @@ async def validate_facts(
         resolve.
     @param placeholders (list[str] | None): receives each entity reference that is neither in the facts nor in the
         graph, in the order first seen, instead of failing on it; None to fail.
+    @param owned (bool): the caller built the facts with canonical ids for this call alone, so they need no copy.
     @return (Extraction): the facts with canonical entity ids; raises ValidationError naming every unresolved
         reference with its row.
     """
@@ -1858,7 +1862,8 @@ async def validate_facts(
     ):
         if not isinstance(collection, list | tuple):
             raise ValidationError(f"facts {name} must be a list, got {type_name(collection)}")
-    facts = _canonical_refs(facts)
+    if not owned:
+        facts = _canonical_refs(facts)
     entity_ids: list[str] = []
     for i, ent in enumerate(facts.entities):
         await take_turn()
@@ -2404,6 +2409,7 @@ async def upsert_entities(
     moving: bool = False,
     marks: Mapping[str, Mapping[str, Any]] | None = None,
     sourced: bool | None = None,
+    first: bool = False,
     exported_at: datetime | None = None,
 ) -> list[Entity]:
     """Insert-semantics upsert of many entities: keep stored names, record new surface forms as aliases, merge the rest.
@@ -2424,8 +2430,10 @@ async def upsert_entities(
     @param marks (Mapping[str, Mapping[str, Any]] | None): alias marks to add to each entity (see alias_marks), by id.
     @param sourced (bool | None): True marks the aliases an entity did not have yet as added by a source, False is a
         write by hand, which takes the marks off the aliases it gives, and None leaves them.
+    @param first (bool): the evidence is from a source with none stored, so it is not looked for, and the caller reads
+        no returned entity, so none is decoded.
     @param exported_at (datetime | None): when the facts were exported, or None for ordinary property updates.
-    @return (list[Entity]): each input's stored entity, in input order.
+    @return (list[Entity]): each input's stored entity, in input order, or none when first.
     """
     merge = _overlay_props if exported_at is not None else _merge_props
     keyed = []
@@ -2465,6 +2473,7 @@ async def upsert_entities(
             for i in range(len(evidence))
         ],
         moving=moving,
+        first=first,
     )
 
     current: dict[str, Entity] = dict(stored)
@@ -2524,8 +2533,9 @@ async def upsert_entities(
                 relevance_at=prev.relevance_at,
             ) | property_history(raw.get(eid), merged_properties, created_at)
         writes[eid] = props
-        current[eid] = decode_entity(props)
-        out.append(current[eid])
+        if not first or len(eids) < len(keyed):
+            current[eid] = decode_entity(props)
+            out.append(current[eid])
 
     for eid, props in writes.items():
         if eid in stored and stored[eid].placeholder:
@@ -2562,7 +2572,7 @@ async def upsert_entities(
         new = fresh is not None and stored.keys().isdisjoint(eid for eid, _ in rows)
         await (fresh if new else runner.upsert_nodes)(ns, L_ENTITY, rows, extra_label=etype)
     await _write_evidence(runner, ns, records, created_at)
-    return out
+    return [] if first else out
 
 
 def placeholder_warning(entity: Entity) -> InsertWarning:
@@ -5375,6 +5385,7 @@ async def upsert_relations(
     values: list[list[Mapping[str, Any]]] | None = None,
     replaces: Mapping[str, str | None] | None = None,
     moving: bool = False,
+    first: bool = False,
 ) -> list[Relation]:
     """Insert-semantics upsert of many relations: merge properties, versioning on change, recording evidence.
 
@@ -5414,7 +5425,9 @@ async def upsert_relations(
         id it moves to, or None when nothing replaces it. One counts toward max_count only when it joins a relation
         that was already current, so the endpoint keeps the place it held.
     @param moving (bool): the evidence moves from other relations (see _plan_evidence).
-    @return (list[Relation]): each input's stored version, in input order.
+    @param first (bool): the evidence is from a source with none stored, so it is not looked for, and the caller reads
+        no returned relation, so none is decoded.
+    @return (list[Relation]): each input's stored version, in input order, or none when first.
     """
     inputs = []
     gave: dict[str, list[Mapping[str, Any]]] = {}
@@ -5452,6 +5465,7 @@ async def upsert_relations(
         stored_props={rid: edge["props"] for rid, edge in stored.items()},
         values=[v for rid, *_ in keyed for v in gave[rid]],
         moving=moving,
+        first=first,
     )
     tracker, existing = await _contradiction_check(
         runner, ns, contradiction, caps, [(rtype, rel.from_entity, rel.to_entity) for _, rtype, rel, _ in keyed], drop
@@ -5587,6 +5601,8 @@ async def upsert_relations(
             rid: await _newest_edge(runner, ns, rid, _is_relation_type) for rid in _dedup_list(r for r, _, _ in out)
         }
         return [_relation_of(stored[rid]) for rid, *_ in inputs]
+    if first:
+        return []
     final = {**writes, **retires}
     result = {}
     for rid, revision, rel in out:
