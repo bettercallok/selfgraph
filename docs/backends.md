@@ -1154,8 +1154,9 @@ several entity types in one call, for a store that keeps no second label.
 
 `hold_writes()` (`holdWrites`) lets a store that commits each statement on its own
 commit a whole write at once. SelfGraph calls it inside `transaction()` when a code
-file is indexed for the first time. From then on the store keeps the writes and
-commits them together when the transaction ends, or drops them when it fails. Reads
+file is indexed for the first time. From then on the store keeps the writes, with
+deletions and updates in their order, and commits them together when the transaction
+ends, or drops them when it fails. A raw Cypher statement still runs at once. Reads
 until then return the graph as it was before those writes. `KuzuStore` and
 `LadybugStore` implement it.
 

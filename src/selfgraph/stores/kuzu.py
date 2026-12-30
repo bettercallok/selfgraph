@@ -298,13 +298,35 @@ class _Writes(list[tuple[str, dict]]):
 
 
 def _grouped(writes: _Writes) -> list[tuple[str, dict]]:
+    """Join the held statements between two that must keep their place: a deletion, an update, or one written alone,
+    and a merge of an edge that an earlier merge wrote with is_current null where this one has a value, or the reverse.
+
+    @param writes (_Writes): the statements and their parameters, in order.
+    @return (list[tuple[str, dict]]): fewer statements that leave the same graph.
+    """
+    done: list[tuple[str, dict]] = []
+    run: list[tuple[str, dict]] = []
+    merged: dict[str, bool] = {}
+    for query, params in writes:
+        alone = query not in _WRITES
+        rows = params["rows"] if not alone and _MERGE_EDGES in query else []
+        null = bool(rows) and rows[0]["isc"] is None
+        if alone or any(merged.get(row["k"], null) != null for row in rows):
+            done += _joined(run)
+            run, merged = [], {}
+        merged.update((row["k"], null) for row in rows)
+        (done if alone else run).append((query, params))
+    return done + _joined(run)
+
+
+def _joined(writes: list[tuple[str, dict]]) -> list[tuple[str, dict]]:
     """Join the held statements that differ only in their rows or labels, since every edge statement scans the
     node table once for its endpoints.
 
     Nodes go first and merged edges last, so an edge finds its endpoints and a merge finds an edge created before it.
     Rows with a null is_current stay apart, so every statement binds one type per column.
 
-    @param writes (_Writes): the statements and their parameters, in order.
+    @param writes (list[tuple[str, dict]]): the statements and their parameters, in order.
     @return (list[tuple[str, dict]]): fewer statements that leave the same graph.
     """
     groups: dict[tuple, tuple[str, dict, list[dict]]] = {}
@@ -568,6 +590,7 @@ _CREATE_EDGES = (
     "CREATE (a)-[r:R {sid: CAST(row.sid AS STRING), ns: $ns, etype: row.et, is_current: CAST(row.isc AS BOOL), "
     "revision: CAST(row.rev AS INT64), doc: row.doc}]->(b)"
 )
+_CHANGES = re.compile(r"\b(?:CREATE|MERGE|SET|DELETE)\b")
 _UNESCAPE = {"escaped": r"\\(.)", "char": r"\1"}
 _BOTH_WAYS = ("(x:N {pk:$pk})-[r:R]->(o:N)", "(o:N)-[r:R]->(x:N {pk:$pk})")
 
@@ -1155,8 +1178,9 @@ class KuzuStore(AutoCommitStore):
         file holds all of them or none.
 
         Reads in the group see the graph as it was before the held writes, so only a write that reads nothing it wrote
-        may ask for this. A group that fails writes nothing. Writes past _HELD_BYTES are committed as the group goes, to
-        bound its memory. A group inside another one, which may read what this one writes, holds nothing.
+        may ask for this. A group that fails writes nothing, except what its raw statements wrote, which run at once.
+        Writes past _HELD_BYTES are committed as the group goes, to bound its memory. A group inside another one, which
+        may read what this one writes, holds nothing.
 
         @return (None): nothing.
         """
@@ -1174,6 +1198,8 @@ class KuzuStore(AutoCommitStore):
             self._statements += len(writes) - 1
             await self._execute("", writes=writes)
             writes.clear()
+            writes.edges.clear()
+            writes.absent.clear()
             writes.size = 0
 
     def _writes(self) -> _Writes | None:
@@ -1201,11 +1227,12 @@ class KuzuStore(AutoCommitStore):
     async def _run(self, query: str, params: Mapping[str, Any] | None = None, *, raw: bool = False) -> CypherResult:
         """Queue bounded internal writes and flush them before any result-bearing statement."""
         pending = self._writes()
-        if pending is not None and not raw and query in _WRITES:
+        changes = pending is not None and (raw or _CHANGES.search(query) is not None)
+        if pending is not None and changes and (raw or not pending.held):
+            pending.absent.clear()
+        if pending is not None and not raw and (changes if pending.held else query in _WRITES):
             self._require_open()
             pending.append((query, dict(params or {})))
-            if not pending.held:
-                pending.absent.clear()
             pending.size += len(_jv(pending[-1][1]).encode("utf-8"))
             if pending.held:
                 if pending.size >= _HELD_BYTES:
@@ -1555,6 +1582,8 @@ class KuzuStore(AutoCommitStore):
         new = await self._unstored_edges([r["k"] for r in edge_rows if r["k"] is not None])
         keyed = (((r["sid"] is None, r["rev"] is None, r["isc"] is None, r["k"] in new), r) for r in edge_rows)
         for (no_sid, no_rev, _, fresh), batch in write_batches(keyed):
+            if (writes := self._writes()) is not None and writes.held:
+                writes.edges.update(r["k"] for r in batch if r["k"] is not None)
             write = (_CREATE_EDGES if no_sid or no_rev or fresh else _MERGE_EDGES) + ("" if no_sid else _MERGE_EDGE_KEY)
             await self._run(_EDGE_ROWS + write, {"rows": batch, "ns": ns, "fl": from_label, "tl": to_label})
 
@@ -1569,7 +1598,6 @@ class KuzuStore(AutoCommitStore):
             return set()
         counts = Counter(keys)
         new = {key for key, n in counts.items() if n == 1} - writes.edges
-        writes.edges.update(counts)
         return new - await self._stored_edge_keys(list(new))
 
     async def _stored_edge_keys(self, keys: list[str]) -> set[str]:
