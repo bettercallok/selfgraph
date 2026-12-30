@@ -65,6 +65,24 @@ def test_a_secret_after_long_text_is_masked_in_linear_time():
             assert masked.endswith(" [redacted]"), part
 
 
+def test_masking_twice_as_long_a_run_of_secret_starts_takes_about_twice_the_time():
+    def cost(text):
+        started = time.process_time()
+        assert redactor(True).mask(f"{text} GOCSPX-FAKEfakeFAKEfake0000")[0].endswith(" [redacted]")
+        return time.process_time() - started
+
+    for part, end in (
+        ("key:", ""),
+        ("x_key=", ""),
+        ("x_key=1", "("),
+        ("eyJ-", ""),
+        ("eyJ-", ".eyJ-"),
+        ("sk-12345678901234567890key=abc123:", ""),
+    ):
+        short, long = (min(cost(part * (size // len(part)) + end) for _ in range(2)) for size in (20_000, 40_000))
+        assert long < 3 * short + 0.05, part
+
+
 def test_the_warning_says_how_much_of_the_text_private_blocks_hide():
     g = fresh_graph("redact-share")
     hidden = "x" * 73 + "🔒"
