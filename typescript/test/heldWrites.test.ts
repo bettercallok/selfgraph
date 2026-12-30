@@ -102,7 +102,12 @@ describe("held Kuzu writes", () => {
         const update = { id: "e", ns: "n", revision: 1, is_current, text: `text ${is_current}` };
         await tx.createEdges("n", "Chunk", "Chunk", [["NEXT", "a", "b", update]]);
       }
+      for (const i of [0, 1, 2, 3, 4, 5, 6, 7]) {
+        const nulls = { id: i & 4 ? "y" : null, revision: i & 2 ? 1 : null, is_current: i & 1 ? true : null };
+        await tx.createEdges("n", "Chunk", "Chunk", [["NULLS", "a", "b", { ...nulls, ns: "n" }]]);
+      }
     });
+    expect(await store.matchEdges("n", { from_label: "Chunk", type: "NULLS" })).toHaveLength(7);
     const [last] = await store.matchEdges("n", { from_label: "Chunk", equals: { id: "e" } });
     expect(last!.props.text).toBe("text false");
     await store.transaction(async (tx) => {

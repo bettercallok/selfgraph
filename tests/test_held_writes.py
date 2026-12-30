@@ -1,4 +1,5 @@
 import asyncio
+import itertools
 
 import pytest
 from helpers import KUZU, EmbeddedStore
@@ -130,6 +131,10 @@ def test_held_deletes_and_writes_of_one_record_run_in_order(tmp_path):
             for current in (True, None, False):
                 props = {"id": "e", "ns": "n", "revision": 1, "is_current": current, "text": f"text {current}"}
                 await tx.create_edges("n", "Chunk", "Chunk", [("NEXT", "a", "b", props)])
+            for id, rev, current in itertools.product((None, "y"), (None, 1), (None, True)):
+                props = {"id": id, "ns": "n", "revision": rev, "is_current": current}
+                await tx.create_edges("n", "Chunk", "Chunk", [("NULLS", "a", "b", props)])
+        assert len(await kuzu.match_edges("n", from_label="Chunk", type="NULLS")) == 7
         edges = await kuzu.match_edges("n", from_label="Chunk", equals={"id": "e"})
         assert [edge["props"]["text"] for edge in edges] == ["text False"]
         await kuzu.close()

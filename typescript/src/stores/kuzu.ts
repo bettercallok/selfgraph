@@ -244,7 +244,7 @@ function grouped(writes: ReadonlyArray<readonly [string, Row]>): Array<[string, 
 }
 
 /**
- * Join the held statements that differ only in their rows or labels, since every edge statement scans the node table once for its endpoints. Rows with a null is_current stay apart, so every statement binds one type per column.
+ * Join the held statements that differ only in their rows or labels, since every edge statement scans the node table once for its endpoints. Rows with nulls in other columns stay apart, so every statement binds one type per column.
  *
  * Nodes go first and merged edges last, so an edge finds its endpoints and a merge finds an edge created before it. An edge written before its endpoints may so be kept, where a group that holds nothing drops it.
  *
@@ -268,7 +268,7 @@ function joined(writes: Array<[string, Row]>): Array<[string, Row]> {
       query = query.replace("$label", "row.label");
       rows = rows.map((row) => ({ ...row, label }));
     }
-    const key = JSON.stringify([query, shared, rows[0]?.isc == null]);
+    const key = JSON.stringify([query, shared, Object.values(rows[0] ?? {}).map((value) => value == null)]);
     const group = groups.get(key) ?? [query, shared, []];
     for (const row of rows) group[2].push(row);
     groups.set(key, group);

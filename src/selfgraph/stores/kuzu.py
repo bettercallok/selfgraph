@@ -338,7 +338,7 @@ def _joined(writes: list[tuple[str, dict]]) -> list[tuple[str, dict]]:
 
     Nodes go first and merged edges last, so an edge finds its endpoints and a merge finds an edge created before it.
     An edge written before its endpoints may so be kept, where a group that holds nothing drops it.
-    Rows with a null is_current stay apart, so every statement binds one type per column.
+    Rows with nulls in other columns stay apart, so every statement binds one type per column.
 
     @param writes (list[tuple[str, dict]]): the statements and their parameters, in order.
     @return (list[tuple[str, dict]]): fewer statements that leave the same graph, except for an edge _joined keeps.
@@ -355,7 +355,7 @@ def _joined(writes: list[tuple[str, dict]]) -> list[tuple[str, dict]]:
             query = query.replace("$label", "row.label")
             label = shared.pop("label")
             rows = [{**row, "label": label} for row in rows]
-        key = (query, rows[0].get("isc") is None, *shared.items())
+        key = (query, *(value is None for value in rows[0].values()), *shared.items())
         groups.setdefault(key, (query, shared, []))[2].extend(rows)
     joined = []
     for query, shared, rows in groups.values():
