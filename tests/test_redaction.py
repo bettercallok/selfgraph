@@ -71,7 +71,14 @@ def test_masking_twice_as_long_a_run_of_secret_starts_takes_about_twice_the_time
         assert redactor(True).mask(f"{text} GOCSPX-FAKEfakeFAKEfake0000")[0].endswith(" [redacted]")
         return time.process_time() - started
 
-    for part, end in (("key:", ""), ("x_key=", ""), ("x_key=1", "("), ("eyJ-", ""), ("eyJ-", ".eyJ-")):
+    for part, end in (
+        ("key:", ""),
+        ("x_key=", ""),
+        ("x_key=1", "("),
+        ("eyJ-", ""),
+        ("eyJ-", ".eyJ-"),
+        ("sk-12345678901234567890key=abc123:", ""),
+    ):
         short, long = (min(cost(part * (size // len(part)) + end) for _ in range(2)) for size in (20_000, 40_000))
         assert long < 3 * short + 0.05, part
 

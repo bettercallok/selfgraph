@@ -112,6 +112,7 @@ it("masks twice as long a run of secret starts in about twice the time", () => {
     ["x_key=1", "("],
     ["eyJ-", ""],
     ["eyJ-", ".eyJ-"],
+    ["sk-12345678901234567890key=abc123:", ""],
   ] as const) {
     const best = (size: number) => {
       const text = part.repeat(size / part.length) + end;

@@ -3,7 +3,6 @@ from __future__ import annotations
 import re
 from collections import deque
 from collections.abc import Iterator, Sequence
-from functools import partial
 from itertools import groupby, zip_longest
 from typing import TypeVar
 
@@ -121,6 +120,8 @@ def _branches() -> list[tuple[str, str, str]]:
 
 
 _BRANCHES = _branches()
+_STARTS = "|".join((r"\beyJ", _EQUALS[0], _COLON[0]))
+_SHARED = re.compile("|".join(f"({before})({secret})" for before, secret, _ in _BRANCHES) + f"|(?={_STARTS})", _FLAGS)
 
 
 def _next(pattern: re.Pattern[str], text: str, pos: int) -> re.Match[str] | None:
@@ -139,30 +140,31 @@ def _next(pattern: re.Pattern[str], text: str, pos: int) -> re.Match[str] | None
     return None
 
 
-def _next_in_runs(
-    start: re.Pattern[str], run: re.Pattern[str], rule: re.Pattern[str], text: str, failed: list[int], pos: int
-) -> re.Match[str] | None:
-    """Find the first match of a rule that reads to the end of a run of characters, trying each run once.
+def _next_shared(text: str, failed: list[int], pos: int) -> tuple[int, re.Match[str]] | None:
+    """Find the first match of the shared patterns at or after a position, reading each run of characters once.
 
-    A rule that fails in a run also fails at every later start in it, so those starts are skipped.
+    The scan stops where a run rule may start, and only then reads that run. So no match is found and then dropped for
+    an earlier one. A rule that fails in a run also fails at every later start in it, so those starts are skipped.
 
-    @param start (re.Pattern[str]): what comes before the run.
-    @param run (re.Pattern[str]): the run a failed match rules out, or no match when it rules out none.
-    @param rule (re.Pattern[str]): the whole rule.
     @param text (str): the text.
-    @param failed (list[int]): the end of the last run ruled out, updated in place.
+    @param failed (list[int]): for each run rule, the end of the last run it failed in, updated in place.
     @param pos (int): the position to search from.
-    @return (re.Match[str] | None): the match, or None when there is none.
+    @return (tuple[int, re.Match[str]] | None): 0 for a joined pattern or the place of a run rule from 1, and the match.
     """
-    while (begin := start.search(text, pos)) is not None:
-        if begin.end() >= failed[0]:
-            match = rule.match(text, begin.start())
+    while (found := _SHARED.search(text, pos)) is not None:
+        if found.group(0):
+            return 0, found
+        for index, (start, run, rule) in enumerate(_RUNS):
+            begin = start.match(text, found.start())
+            if begin is None or begin.end() < failed[index]:
+                continue
+            match = rule.match(text, found.start())
             if match is not None:
-                return match
+                return index + 1, match
             ruled_out = run.match(text, begin.end())
             if ruled_out is not None:
-                failed[0] = ruled_out.end()
-        pos = begin.start() + 1
+                failed[index] = ruled_out.end()
+        pos = found.start() + 1
     return None
 
 
@@ -262,12 +264,10 @@ def _without_mentions(text: str) -> str:
 
 class Redactor:
     def __init__(self, extra: Sequence[str] = ()) -> None:
-        """Compile the joined patterns into one scan and each extra pattern on its own, so its groups stay local.
+        """Compile each extra pattern on its own, so its groups stay local.
 
         @param extra (Sequence[str]): extra regular expressions whose matches are masked as secrets.
         """
-        shared = re.compile("|".join(f"({before})({secret})" for before, secret, _ in _BRANCHES), _FLAGS)
-        self._shared = shared
         self._extra = [re.compile(f"(?:{p})", _FLAGS) for p in extra]
 
     def _matches(self, text: str) -> Iterator[tuple[int, re.Match[str]]]:
@@ -276,22 +276,21 @@ class Redactor:
         @param text (str): the text.
         @return (Iterator[tuple[int, re.Match[str]]]): the place of the pattern and the match, in text order.
         """
-        given = _without_mentions(text)
-        finders = [
-            partial(_next, self._shared, given),
-            *(partial(_next_in_runs, *rule, given, [0]) for rule in _RUNS),
-            *(partial(_next, pattern, text) for pattern in self._extra),
-        ]
-        found = [find(0) for find in finders]
+        given, failed = _without_mentions(text), [0] * len(_RUNS)
+        shared = _next_shared(given, failed, 0)
+        extra = [_next(pattern, text, 0) for pattern in self._extra]
         pos = 0
         while True:
-            for index, match in enumerate(found):
+            if shared is not None and shared[1].start() < pos:
+                shared = _next_shared(given, failed, pos)
+            for index, match in enumerate(extra):
                 if match is not None and match.start() < pos:
-                    found[index] = finders[index](pos)
-            live = [(match.start(), index, match) for index, match in enumerate(found) if match is not None]
+                    extra[index] = _next(self._extra[index], text, pos)
+            live = [shared] if shared is not None else []
+            live += [(index, match) for index, match in enumerate(extra, len(_RUNS) + 1) if match is not None]
             if not live:
                 return
-            _, index, match = min(live, key=lambda item: item[:2])
+            index, match = min(live, key=lambda item: (item[1].start(), item[0]))
             yield index, match
             pos = match.end()
 

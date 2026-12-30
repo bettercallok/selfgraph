@@ -113,10 +113,15 @@ const RUNS = (
     [COLON, COLON[0], `${VALUE}*`],
   ] as const
 ).map(([[before, secret], start, run]) => ({
-  start: new RegExp(start, "gi"),
+  start: new RegExp(start, "iy"),
   run: new RegExp(run, "iy"),
   rule: new RegExp(`(${before})(${secret})`, "iy"),
 }));
+const STARTS = [String.raw`\beyJ`, EQUALS[0], COLON[0]].join("|");
+const SHARED = new RegExp(
+  `${BRANCHES.map(([before, secret]) => `(${before})(${secret})`).join("|")}|(?=${STARTS})`,
+  "gi",
+);
 
 /**
  * Find the first non-empty match of a pattern at or after a position.
@@ -137,34 +142,45 @@ function nextMatch(pattern: RegExp, text: string, from: number): RegExpExecArray
 }
 
 /**
- * Build a finder for a rule that reads to the end of a run of characters, trying each run once.
- * A rule that fails in a run also fails at every later start in it, so those starts are skipped.
+ * Match a sticky pattern at one position.
  *
- * @param rule ((typeof RUNS)[number]): what comes before the run, the run a failed match rules out, and the whole rule.
+ * @param pattern (RegExp): the compiled pattern, with the y flag.
  * @param text (string): the text.
- * @return ((from: number) => RegExpExecArray | null): the first match at or after a position, or null when there is none.
+ * @param at (number): the position.
+ * @return (RegExpExecArray | null): the match, or null when there is none there.
  */
-function runMatcher(
-  { start, run, rule }: (typeof RUNS)[number],
-  text: string,
-): (from: number) => RegExpExecArray | null {
-  let failed = 0;
-  return (from) => {
-    for (let at = from; ; ) {
-      start.lastIndex = at;
-      const begin = start.exec(text);
-      if (!begin) return null;
-      const end = begin.index + begin[0].length;
-      if (end >= failed) {
-        rule.lastIndex = begin.index;
-        const match = rule.exec(text);
-        if (match) return match;
-        run.lastIndex = end;
-        if (run.test(text)) failed = run.lastIndex;
-      }
-      at = begin.index + 1;
+function matchAt(pattern: RegExp, text: string, at: number): RegExpExecArray | null {
+  pattern.lastIndex = at;
+  return pattern.exec(text);
+}
+
+/**
+ * Find the first match of the shared patterns at or after a position, reading each run of characters once.
+ *
+ * The scan stops where a run rule may start, and only then reads that run. So no match is found and then dropped for
+ * an earlier one. A rule that fails in a run also fails at every later start in it, so those starts are skipped.
+ *
+ * @param text (string): the text.
+ * @param failed (number[]): for each run rule, the end of the last run it failed in, updated in place.
+ * @param from (number): the position to search from.
+ * @return ([number, RegExpExecArray] | null): 0 for a joined pattern or the place of a run rule from 1, and the match.
+ */
+function nextShared(text: string, failed: number[], from: number): [number, RegExpExecArray] | null {
+  for (let pos = from; ; ) {
+    SHARED.lastIndex = pos;
+    const found = SHARED.exec(text);
+    if (!found) return null;
+    if (found[0]) return [0, found];
+    for (const [index, { start, run, rule }] of RUNS.entries()) {
+      const begin = matchAt(start, text, found.index);
+      if (!begin || found.index + begin[0].length < failed[index]!) continue;
+      const match = matchAt(rule, text, found.index);
+      if (match) return [index + 1, match];
+      const ruledOut = matchAt(run, text, found.index + begin[0].length);
+      if (ruledOut) failed[index] = ruledOut.index + ruledOut[0].length;
     }
-  };
+    pos = found.index + 1;
+  }
 }
 
 /**
@@ -294,16 +310,14 @@ function withoutMentions(text: string): string {
 }
 
 export class Redactor {
-  private readonly shared: RegExp;
   private readonly extra: RegExp[];
 
   /**
-   * Compile the joined patterns into one scan and each extra pattern on its own, so its groups stay local.
+   * Compile each extra pattern on its own, so its groups stay local.
    *
    * @param extra (readonly string[]): extra regular expressions whose matches are masked as secrets.
    */
   constructor(extra: readonly string[] = []) {
-    this.shared = new RegExp(BRANCHES.map(([before, secret]) => `(${before})(${secret})`).join("|"), "gi");
     this.extra = extra.map((p) => new RegExp(`(?:${p})`, "gi"));
   }
 
@@ -315,27 +329,24 @@ export class Redactor {
    */
   private *matches(text: string): Generator<[number, RegExpExecArray]> {
     const given = withoutMentions(text);
-    const finders = [
-      (from: number) => nextMatch(this.shared, given, from),
-      ...RUNS.map((rule) => runMatcher(rule, given)),
-      ...this.extra.map((pattern) => (from: number) => nextMatch(pattern, text, from)),
-    ];
-    const found = finders.map((find) => find(0));
+    const failed = RUNS.map(() => 0);
+    let shared = nextShared(given, failed, 0);
+    const extra = this.extra.map((pattern) => nextMatch(pattern, text, 0));
     let pos = 0;
     for (;;) {
-      let best = -1;
-      for (const [index, find] of finders.entries()) {
-        let match = found[index] ?? null;
+      if (shared && shared[1].index < pos) shared = nextShared(given, failed, pos);
+      let best = shared;
+      for (const [index, pattern] of this.extra.entries()) {
+        let match = extra[index] ?? null;
         if (match && match.index < pos) {
-          match = find(pos);
-          found[index] = match;
+          match = nextMatch(pattern, text, pos);
+          extra[index] = match;
         }
-        if (match && (best < 0 || match.index < found[best]!.index)) best = index;
+        if (match && (!best || match.index < best[1].index)) best = [RUNS.length + 1 + index, match];
       }
-      if (best < 0) return;
-      const match = found[best]!;
-      yield [best, match];
-      pos = match.index + match[0].length;
+      if (!best) return;
+      yield best;
+      pos = best[1].index + best[1][0].length;
     }
   }
 
