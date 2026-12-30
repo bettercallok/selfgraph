@@ -4914,19 +4914,31 @@ async function sourcesErase(graph: SelfGraph): Promise<object> {
   const people = [ann, { type: "Company", name: "Acme" }, { type: "Company", name: "Bo" }];
   const works = { from_entity: "person:ann", type: "WORKS_AT", to_entity: "company:acme" };
   const knows = { from_entity: "person:ann", type: "KNOWS", to_entity: "company:bo" };
-  const facts = { entities: people, relations: [{ ...works, properties: { note: "x", since: "2019" } }, knows] };
+  const likes = { subject_entity: "person:ann", key: "firm", value_entity: "company:acme" };
+  const facts = {
+    entities: people,
+    relations: [{ ...works, properties: { note: "x", since: "2019" } }, knows],
+    preferences: [{ ...likes, strength: 0.9, about_entity: "company:bo", properties: { via: "crm" } }],
+  };
   await g.entities.create("Bo", "Company");
   await g.insert.facts({ entities: [{ ...ann, aliases: [], properties: { team: "blue" } }] }, { source_id: "wiki" });
   await g.insert.text("Ann works at Acme and knows Bo.", { source_id: "crm", facts });
-  const wiki = { entities: people.slice(1, 2), relations: [{ ...works, properties: { since: "2019" } }] };
+  const wiki = {
+    entities: people.slice(1, 2),
+    relations: [{ ...works, properties: { since: "2019" } }],
+    preferences: [{ ...likes, strength: 1.0 }],
+  };
   await g.insert.facts(wiki, { source_id: "wiki" });
+  await g.preferences.update((await g.preferences.list()).items[0]!.id, { strength: 0.9 });
   await g.insert.facts({ entities: people.slice(1, 2), relations: [{ ...works, properties: { note: "x" } }] });
   const origin = new SelfGraph(graph.store, { namespace: `${graph.namespace}_erase_origin` });
   await origin.entities.create("Ann", "Person");
   await origin.maintenance.migrateAttributes("Person", "default", { key: "nickname", dry_run: false });
   await g.insert.facts(await origin.exportFacts(), { source_id: "import" });
   const stored = await g.store.matchNodes(g.namespace, "Evidence");
-  const values = stored.map((row) => (row.values_json as string | undefined) ?? "").sort(comparePy);
+  const values = stored
+    .map((row) => ((row.values_json as string) ?? "").replace(/"\d{4}-[^"]*"/g, "0"))
+    .sort(comparePy);
   const byHand = stored
     .filter((row) => !row.source_id)
     .map((row) => [row.id as string, row.target_id] as const)
@@ -5000,6 +5012,7 @@ async function sourcesErase(graph: SelfGraph): Promise<object> {
   await roomy.sources.retire("New", { at: "2023-01-01" });
   await roomy.sources.retire("Prior", { at: "2024-01-01" });
   const refilled = await roomy.sources.erase("Acme");
+  const [pref] = (await g.preferences.list()).items;
   const stance = { subject_entity: "person:ann", key: "job", value_entity: "company:acme" };
   for (const [source_id, held, event_time] of [
     ["old", "disinterest", "2010-01-01"],
@@ -5011,6 +5024,7 @@ async function sourcesErase(graph: SelfGraph): Promise<object> {
   await capped.sources.erase("new");
   const [back] = (await capped.preferences.list()).items;
   return {
+    preference: [pref!.strength, pref!.about_entity, pref!.properties],
     stance: (await capped.preferences.versions(back!.id)).map((v) => [
       v.stance,
       v.revision,
@@ -7813,6 +7827,23 @@ async function earlyDrop(graph: SelfGraph): Promise<Record<string, unknown[]>> {
     const [full, first] = [await best(200), await best(6)];
     const leads = JSON.stringify(first) === JSON.stringify(full.slice(0, 6));
     out[query] = [first, leads, (await g.retrieve(query, { budget_tokens: 900 })).context];
+  }
+  const pets = ["The quota film 🎬 was shot by Zoë O'Hara.", "Zoë O'Hara moved to Bergen.", "O'Hara, Zoë: 会議 notes."];
+  for (const [i, text] of [...pets, "Bergen has a refund office.", "The quota rose."].entries()) {
+    await g.insert.text(text, { source_id: `z${i}` });
+  }
+  const cases: SearchOptions[] = [
+    {},
+    { as_of: "2100-01-01" },
+    { source_ids: ["z0", "z1", "z2", "d1"] },
+    { rerank: "lexical" },
+  ];
+  for (const options of cases) {
+    const named = Object.keys(options).map((key) => `'${key}'`);
+    for (const query of ["who shot the quota film", "ledger plan", "税 film"]) {
+      const found = await g.search(query, { kinds: ["passage"], explain: true, ...options });
+      out[`linked ${query} [${named.join(", ")}]`] = found.hits;
+    }
   }
   return out;
 }

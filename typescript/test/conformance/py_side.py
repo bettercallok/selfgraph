@@ -3658,18 +3658,22 @@ async def sources_erase(graph):
     works = {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:acme"}
     knows = {"from_entity": "person:ann", "type": "KNOWS", "to_entity": "company:bo"}
     facts = {"entities": people, "relations": [{**works, "properties": {"note": "x", "since": "2019"}}, knows]}
+    likes = {"subject_entity": "person:ann", "key": "firm", "value_entity": "company:acme"}
+    facts["preferences"] = [{**likes, "strength": 0.9, "about_entity": "company:bo", "properties": {"via": "crm"}}]
     await g.entities.create("Bo", "Company")
     await g.insert.facts({"entities": [{**ann, "aliases": [], "properties": {"team": "blue"}}]}, source_id="wiki")
     await g.insert.text("Ann works at Acme and knows Bo.", source_id="crm", facts=facts)
     wiki = {"entities": people[1:2], "relations": [{**works, "properties": {"since": "2019"}}]}
+    wiki["preferences"] = [{**likes, "strength": 1.0}]
     await g.insert.facts(wiki, source_id="wiki")
+    await g.preferences.update((await g.preferences.list()).items[0].id, strength=0.9)
     await g.insert.facts({"entities": people[1:2], "relations": [{**works, "properties": {"note": "x"}}]})
     origin = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_erase_origin")
     await origin.entities.create("Ann", "Person")
     await origin.maintenance.migrate_attributes("Person", "default", key="nickname", dry_run=False)
     await g.insert.facts(await origin.export_facts(), source_id="import")
     stored = await g.store.match_nodes(g.namespace, "Evidence")
-    values = sorted(row.get("values_json") or "" for row in stored)
+    values = sorted(re.sub(r'"\d{4}-[^"]*"', "0", row.get("values_json") or "") for row in stored)
     by_hand = sorted([row["id"], row["target_id"]] for row in stored if not row["source_id"])
 
     def counts(r):
@@ -3729,6 +3733,7 @@ async def sources_erase(graph):
     await roomy.sources.retire("New", at="2023-01-01")
     await roomy.sources.retire("Prior", at="2024-01-01")
     refilled = await roomy.sources.erase("Acme")
+    [pref] = (await g.preferences.list()).items
     stance = {"subject_entity": "person:ann", "key": "job", "value_entity": "company:acme"}
     for source, held, start in (("old", "disinterest", "2010-01-01"), ("new", "preference", "2015-01-01")):
         stated = {**stance, "stance": held, "event_time": start}
@@ -3736,6 +3741,7 @@ async def sources_erase(graph):
     await capped.sources.erase("new")
     [back] = (await capped.preferences.list()).items
     return {
+        "preference": [pref.strength, pref.about_entity, pref.properties],
         "stance": [
             [v.stance, v.revision, v.is_current, json_iso(v.event_time), json_iso(v.invalidated_at)]
             for v in await capped.preferences.versions(back.id)
@@ -7372,6 +7378,13 @@ async def early_drop(graph):
         full = [[h.id, h.score, h.matched] for h in (await g.search(query, kinds=["passage"], k=200)).hits]
         best = [[h.id, h.score, h.matched] for h in (await g.search(query, kinds=["passage"], k=6)).hits]
         out[query] = [best, best == full[:6], (await g.retrieve(query, budget_tokens=900)).context]
+    pets = ["The quota film 🎬 was shot by Zoë O'Hara.", "Zoë O'Hara moved to Bergen.", "O'Hara, Zoë: 会議 notes."]
+    for i, text in enumerate([*pets, "Bergen has a refund office.", "The quota rose."]):
+        await g.insert.text(text, source_id=f"z{i}")
+    for options in ({}, {"as_of": "2100-01-01"}, {"source_ids": ["z0", "z1", "z2", "d1"]}, {"rerank": "lexical"}):
+        for query in ("who shot the quota film", "ledger plan", "税 film"):
+            found = await g.search(query, kinds=["passage"], explain=True, **options)
+            out[f"linked {query} {sorted(options)}"] = found.model_dump(mode="json")["hits"]
     return out
 
 
