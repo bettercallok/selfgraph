@@ -8653,6 +8653,29 @@ export async function returnedTargets(
 }
 
 /**
+ * List the facts that come back when a replaced version of a source is saved again.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param sourceId (string | null): the source that saves the text, or null for none.
+ * @param version (string | null): the recorded version of the text, or null without a source.
+ * @param facts (ParsedExtraction): the facts the text states.
+ * @return (Promise<Set<string>>): what returnedTargets lists, or nothing when the version is not a replaced one.
+ */
+export async function resavedTargets(
+  runner: Runner,
+  ns: string,
+  sourceId: string | null,
+  version: string | null,
+  facts: ParsedExtraction,
+): Promise<Set<string>> {
+  const row = version === null ? null : await runner.getNode(ns, L_SOURCE_VERSION, version);
+  if (sourceId === null || row === null || (row.replaced_by ?? null) === null) return new Set();
+  const prior = await sourceTargets(runner, ns, sourceId);
+  return returnedTargets(runner, ns, sourceId, prior, facts);
+}
+
+/**
  * Report whether a source with no stored evidence was never recorded, and states only entities and relations.
  *
  * Such a source has no version to replace and no fact that comes back, and nothing its insert reads after its first write depends on that write, so a store that can hold the writes commits them together.
@@ -8961,6 +8984,40 @@ export async function bumpWriteGeneration(runner: Runner, ns: string): Promise<[
   const token = randomBytes(16).toString("hex");
   await runner.upsertNode(ns, L_WRITE_GENERATION, slot, { id: slot, token });
   return [slot, token];
+}
+
+/**
+ * Make a replaced version of a source current again, when its content is saved again without replace_source.
+ *
+ * The source's other versions stay as they are.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param sourceId (string): the source id.
+ * @param version (string): the replaced version that was saved again.
+ * @param at (Date): the insert's effective time, when the version counts again.
+ * @param known (Date): the timestamp of the write.
+ */
+export async function reviveVersion(
+  runner: Runner,
+  ns: string,
+  sourceId: string,
+  version: string,
+  at: Date,
+  known: Date,
+): Promise<void> {
+  const row = await runner.getNode(ns, L_SOURCE_VERSION, version);
+  if (row === null || (row.replaced_by ?? null) === null) return;
+  const history = loadsStored<Array<Record<string, string | null>>>(row, "replacements_json", [], "array");
+  const last = history.at(-1);
+  if (last) Object.assign(last, { until: toIso(known), valid_until: toIso(at) });
+  const mark = { ...row, replaced_at: null, replaced_by: null, replacements_json: dumps(history) };
+  const targets = await versionTargets(runner, ns, sourceId, version);
+  await dropWitnesses(runner, ns, targets);
+  const support = await nodesWhere(runner, ns, L_EVIDENCE, "target_id", targets);
+  const live = await liveSources(runner, ns, support, new Map([[version, mark]]));
+  await writeSourceCounts(runner, ns, new Map(targets.map((target) => [target, live.get(target)?.size ?? 0])));
+  await runner.upsertNode(ns, L_SOURCE_VERSION, version, mark);
 }
 
 /**

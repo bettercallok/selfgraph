@@ -1,4 +1,5 @@
 import json
+import re
 import time
 from pathlib import Path
 
@@ -6,12 +7,13 @@ import pytest
 from helpers import FakeLLM, extracting_llm, fresh_graph, json_file, kuzu_main, mcp_session, run, store_settings
 
 from selfgraph import ValidationError
-from selfgraph._redact import PATTERNS, redactor
+from selfgraph._redact import _FLAGS, PATTERNS, _live, _without_mentions, redactor
 from selfgraph.runtime import build_graph, check_settings
 
 SHARED = json.loads((Path(__file__).parent / "fixtures" / "redaction_cases.json").read_text(encoding="utf-8"))
 KEY = "sk-proj-FAKEfakeFAKEfake0000notreal"
 NOTE = f"Deploy notes.\nAnn set OPENAI_API_KEY={KEY} for the staging job.\n<private>Ann lives at 12 Elm Street.</private>\nAnn works at Acme."
+HEXED = "dop_v1_{0} shpat_{1} dapi{1}".format("0123456789abcdef" * 4, "0123456789abcdef" * 2)
 QUOTE = f"Ann uses token={KEY} at Acme"
 FACTS = {
     "entities": [{"type": "Person", "name": "Ann"}, {"type": "Company", "name": "Acme"}],
@@ -38,10 +40,37 @@ def test_the_shared_patterns_and_cases_match_the_fixture_both_sdks_read():
         assert redactor(case.get("extra", True)).mask(case["redacted"]) == (case["redacted"], 0, 0)
 
 
+def test_every_shared_pattern_has_a_case_that_its_hint_lets_through():
+    texts = [case["text"] for case in SHARED["cases"]] + [HEXED]
+    for place, (before, secret, _) in enumerate(PATTERNS):
+        matched = [text for text in texts if re.search(f"{before}(?:{secret})", text, _FLAGS)]
+        assert matched, f"add a case for {secret}"
+        for text in matched:
+            assert place in _live(text.lower()), secret
+
+
+def test_skipping_patterns_by_hint_masks_the_same_as_scanning_for_all_of_them():
+    every = re.compile("|".join(f"({before})({secret})" for before, secret, _ in PATTERNS), _FLAGS)
+
+    def scan(text):
+        counts = [0, 0]
+
+        def replace(match):
+            index = next(i for i in range(len(PATTERNS)) if match.group(2 * i + 2) is not None)
+            counts[index == 0] += 1
+            return match.group(2 * index + 1) + PATTERNS[index][2]
+
+        return every.sub(replace, _without_mentions(text)).replace("\0", "<"), *counts
+
+    texts = [case["text"] for case in SHARED["cases"]] + [HEXED]
+    texts += [f"{a} {b}" for a, b in zip(texts, texts[1:] + texts[:1], strict=True)] + ["\n".join(texts)]
+    for text in texts:
+        for form in (text, text.upper(), text.lower(), text.swapcase(), f"\u0130\u212a {text}"):
+            assert redactor(True).mask(form) == scan(form)
+
+
 def test_hex_provider_tokens_are_masked():
-    hexed = "0123456789abcdef"
-    text = f"dop_v1_{hexed * 4} shpat_{hexed * 2} dapi{hexed * 2}"
-    assert redactor(True).mask(text) == ("[redacted] [redacted] [redacted]", 3, 0)
+    assert redactor(True).mask(HEXED) == ("[redacted] [redacted] [redacted]", 3, 0)
 
 
 def test_a_secret_after_long_text_is_masked_in_linear_time():

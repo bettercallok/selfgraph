@@ -481,6 +481,32 @@ def _report(progress: Callable[[int, int], object] | None, kinds: tuple[Sequence
         progress(sum(map(len, kinds[: kind + 1])), sum(map(len, kinds)))
 
 
+async def _resaved_targets(
+    tx: GraphPrimitives,
+    ns: str,
+    source_id: str | None,
+    parsed_text: str | None,
+    sizes: tuple[int, int] | None,
+    facts: Extraction,
+    resolved: Extraction,
+) -> set[str]:
+    """List the facts that come back when a text added to a source was replaced and is saved again.
+
+    @param tx (GraphPrimitives): graph runner.
+    @param ns (str): namespace.
+    @param source_id (str | None): the source the text is added to, or None when it replaces one or has none.
+    @param parsed_text (str | None): the source text, or None for insert.facts.
+    @param sizes (tuple[int, int] | None): the chunk size and overlap, or None for the defaults.
+    @param facts (Extraction): the facts as given.
+    @param resolved (Extraction): the facts to write.
+    @return (set[str]): the ids that come back.
+    """
+    if source_id is None:
+        return set()
+    version = await insert_version(tx, ns, source_id, parsed_text, sizes, facts, False)
+    return await _ops.resaved_targets(tx, ns, source_id, version, resolved)
+
+
 @tool_signatures
 class SelfGraph:
     """Build and query a knowledge graph in one namespace.
@@ -2249,6 +2275,8 @@ class SelfGraph:
             returned = (
                 set() if fresh else await _ops.returned_targets(tx, ns, replaced, () if stopped else prior, resolved)
             )
+            added_to = None if replace_source else source_id
+            returned |= await _resaved_targets(tx, ns, added_to, parsed_text, sizes, facts, resolved)
             tracked = stopped is not None
             judgment = None
             if judged and self._judge_llm is not None:
@@ -2488,6 +2516,11 @@ class SelfGraph:
                         found.extend(notes)
                         await tx.upsert_nodes(ns, L_SOURCE_VERSION, marks)
                     diff = SourceDiff(kept=sorted(produced & prior), added=sorted(produced - prior), retired=retired)
+
+            if not replace_source and source_id is not None and source_version is not None:
+                await _ops.revive_version(
+                    tx, ns, source_id, source_version, aware(default_event_time or created_at), created_at
+                )
 
             left = "off" if conflicts == "off" else "warn"
             bridged = (
