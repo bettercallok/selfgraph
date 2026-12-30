@@ -7,7 +7,7 @@ import pytest
 from helpers import FakeLLM, extracting_llm, fresh_graph, json_file, kuzu_main, mcp_session, run, store_settings
 
 from selfgraph import ValidationError
-from selfgraph._redact import _FLAGS, PATTERNS, _shared, _without_mentions, redactor
+from selfgraph._redact import _FLAGS, PATTERNS, _live, _without_mentions, redactor
 from selfgraph.runtime import build_graph, check_settings
 
 SHARED = json.loads((Path(__file__).parent / "fixtures" / "redaction_cases.json").read_text(encoding="utf-8"))
@@ -42,11 +42,11 @@ def test_the_shared_patterns_and_cases_match_the_fixture_both_sdks_read():
 
 def test_every_shared_pattern_has_a_case_that_its_hint_lets_through():
     texts = [case["text"] for case in SHARED["cases"]] + [HEXED]
-    for scan in _shared()[0]:
-        matched = [text for text in texts if scan.pattern.search(text)]
-        assert matched, f"add a case for {scan.pattern.pattern}"
+    for place, (before, secret, _) in enumerate(PATTERNS):
+        matched = [text for text in texts if re.search(f"{before}(?:{secret})", text, _FLAGS)]
+        assert matched, f"add a case for {secret}"
         for text in matched:
-            assert scan.may_match(text.lower()), scan.pattern.pattern
+            assert place in _live(text.lower()), secret
 
 
 def test_skipping_patterns_by_hint_masks_the_same_as_scanning_for_all_of_them():
@@ -100,7 +100,14 @@ def test_masking_twice_as_long_a_run_of_secret_starts_takes_about_twice_the_time
         assert redactor(True).mask(f"{text} GOCSPX-FAKEfakeFAKEfake0000")[0].endswith(" [redacted]")
         return time.process_time() - started
 
-    for part, end in (("key:", ""), ("x_key=", ""), ("x_key=1", "("), ("eyJ-", "")):
+    for part, end in (
+        ("key:", ""),
+        ("x_key=", ""),
+        ("x_key=1", "("),
+        ("eyJ-", ""),
+        ("eyJ-", ".eyJ-"),
+        ("sk-12345678901234567890key=abc123:", ""),
+    ):
         short, long = (min(cost(part * (size // len(part)) + end) for _ in range(2)) for size in (20_000, 40_000))
         assert long < 3 * short + 0.05, part
 
