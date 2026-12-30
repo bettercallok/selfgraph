@@ -360,6 +360,15 @@ describe("Ossie import", () => {
     expect(warnings).toEqual(["value type Json: read as integer"]);
   });
 
+  it("leaves later exports and imports alone when an exported json type is edited", () => {
+    const schema = Schema.parse(OSSIE.json_names);
+    const edited = toOssie(schema) as { concepts: Array<{ extends: string[] }> };
+    const saved = JSON.stringify(toOssie(schema));
+    edited.concepts.at(-1)!.extends[0] = "Integer";
+    expect(JSON.stringify(toOssie(schema))).toBe(saved);
+    expect(fromOssie(JSON.parse(saved))).toEqual({ schema, warnings: [] });
+  });
+
   it("drops a joined max_count stricter than the document", () => {
     const { schema, warnings } = fromOssie(OSSIE.joins);
     expect(schema.relations).toEqual(Schema.parse({ relations: OSSIE.joined.relations }).relations);

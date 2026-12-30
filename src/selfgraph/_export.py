@@ -182,7 +182,7 @@ def to_ossie(schema: Schema) -> dict[str, Any]:
             del concept["relationships"]
         components.append(concept)
     if any(prop.type == "json" for entity in schema.entities for prop in entity.properties):
-        components.append({"name": json_name, **_OSSIE_JSON})
+        components.append({"name": json_name, **_OSSIE_JSON, "extends": [*_OSSIE_JSON["extends"]]})
     return {"version": OSSIE_VERSION, "name": schema.name or "selfgraph", "concepts": components}
 
 
