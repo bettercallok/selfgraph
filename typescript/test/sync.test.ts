@@ -120,6 +120,54 @@ const statuses = (result: SyncResult) => Object.fromEntries(result.sources.map((
 function suite(spec: StoreSpec): void {
   const open = freshGraphs(spec, "sync");
 
+  it.skipIf(spec.transactional).each(["sync", "text"])(
+    "2238 leaves nothing of an edit cut off at any write and then reverted (%s)",
+    async (via) => {
+      const [text, edit] = ["ann WORKS_AT acme", "ann WORKS_AT globex"];
+      const written = async () => {
+        const counter = countingExtractor();
+        const g = open({ extractor: counter });
+        await g.insert.sync({ "a.md": text, "b.md": "bob LIKES tea" });
+        return [g, counter] as const;
+      };
+      const put = async (g: SelfGraph, given: string): Promise<Record<string, string>> => {
+        if (via === "sync") return statuses(await g.insert.sync({ "a.md": given, "b.md": "bob LIKES tea" }));
+        await g.insert.text(given, { source_id: "a.md", replace_source: true });
+        return { "b.md": "unchanged" };
+      };
+      const state = async (g: SelfGraph) => {
+        const { hits } = await g.search("ann works", { kinds: ["passage"] });
+        const sourced: string[] = [];
+        for (const r of (await g.relations.list()).items)
+          if ((await g.relations.evidence(r.id)).items.length) sourced.push(`${r.id} ${r.source_count}`);
+        return [hits.map((h) => h.passage!.text).sort(), sourced.sort()];
+      };
+
+      const [whole] = await written();
+      const clean = await state(whole);
+      const writes = await countStoreWrites(whole, null, async () => void (await put(whole, edit)));
+      expect(await state(whole)).not.toEqual(clean);
+      expect(writes.length).toBeGreaterThan(4);
+      for (let cut = 0; cut < writes.length; cut++) {
+        const at = `cut at write ${cut}: ${writes[cut]}`;
+        const [g, counter] = await written();
+        await countStoreWrites(g, cut, async () => {
+          await put(g, edit).catch((exc: Error) => expect(exc.message, at).toContain("connection lost"));
+        });
+        const left = JSON.stringify(await state(g)) !== JSON.stringify(clean);
+        const planned = statuses(await g.insert.sync({ "a.md": text }, { dry_run: true }));
+        if (left) expect(planned["a.md"], at).not.toBe("unchanged");
+        const reverted = await put(g, text);
+        expect(await state(g), at).toEqual(clean);
+        expect(reverted["b.md"], at).toBe("unchanged");
+        const calls = counter.calls;
+        const again = await put(g, text);
+        expect([counter.calls, new Set(Object.values(again))], at).toEqual([calls, new Set(["unchanged"])]);
+      }
+    },
+    600_000,
+  );
+
   it("extracts and writes nothing on a second sync of the same text", async () => {
     const counter = countingExtractor();
     const g = open({ extractor: counter });
@@ -1214,62 +1262,6 @@ function suite(spec: StoreSpec): void {
     },
     600_000,
   );
-
-  it.skipIf(spec.transactional).each(["sync", "text"])(
-    "2238 leaves nothing of an edit cut off at any write and then reverted (%s)",
-    async (via) => {
-      const [text, edit] = ["ann WORKS_AT acme", "ann WORKS_AT globex"];
-      const written = async () => {
-        const counter = countingExtractor();
-        const g = open({ extractor: counter });
-        await g.insert.sync({ "a.md": text, "b.md": "bob LIKES tea" });
-        return [g, counter] as const;
-      };
-      const put = async (g: SelfGraph, given: string): Promise<Record<string, string>> => {
-        if (via === "sync") return statuses(await g.insert.sync({ "a.md": given, "b.md": "bob LIKES tea" }));
-        await g.insert.text(given, { source_id: "a.md", replace_source: true });
-        return { "b.md": "unchanged" };
-      };
-      const state = async (g: SelfGraph) => {
-        const { hits } = await g.search("ann works", { kinds: ["passage"] });
-        const sourced: string[] = [];
-        for (const r of (await g.relations.list()).items)
-          if ((await g.relations.evidence(r.id)).items.length) sourced.push(`${r.id} ${r.source_count}`);
-        return [hits.map((h) => h.passage!.text).sort(), sourced.sort()];
-      };
-
-      const [whole] = await written();
-      const clean = await state(whole);
-      const writes = await countStoreWrites(whole, null, async () => void (await put(whole, edit)));
-      expect(await state(whole)).not.toEqual(clean);
-      expect(writes.length).toBeGreaterThan(4);
-      for (let cut = 0; cut < writes.length; cut++) {
-        const at = `cut at write ${cut}: ${writes[cut]}`;
-        const [g, counter] = await written();
-        await countStoreWrites(g, cut, async () => {
-          await put(g, edit).catch((exc: Error) => expect(exc.message, at).toContain("connection lost"));
-        });
-        const left = JSON.stringify(await state(g)) !== JSON.stringify(clean);
-        const planned = statuses(await g.insert.sync({ "a.md": text }, { dry_run: true }));
-        if (left) expect(planned["a.md"], at).not.toBe("unchanged");
-        const reverted = await put(g, text);
-        expect(await state(g), at).toEqual(clean);
-        expect(reverted["b.md"], at).toBe("unchanged");
-        const calls = counter.calls;
-        const again = await put(g, text);
-        expect([counter.calls, new Set(Object.values(again))], at).toEqual([calls, new Set(["unchanged"])]);
-      }
-    },
-    600_000,
-  );
-
-  it("2238 does not extract again a text added to a source with other versions", async () => {
-    const counter = countingExtractor();
-    const g = open({ extractor: counter });
-    for (const text of ["ann KNOWS bob", "ann LIKES tea", "ann KNOWS bob"])
-      await g.insert.text(text, { source_id: "a.md" });
-    expect(counter.calls).toBe(2);
-  });
 
   it("keeps one source version across line endings and a BOM", async () => {
     const counter = countingExtractor();

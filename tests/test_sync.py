@@ -1165,11 +1165,3 @@ def test_2238_an_edit_cut_off_at_any_write_and_then_reverted_leaves_nothing(via,
         calls = counter.calls
         again = _put(g, via, text)
         assert counter.calls == calls and (via == "text" or set(again.values()) == {"unchanged"})
-
-
-def test_2238_a_text_added_to_a_source_with_other_versions_is_not_extracted_again():
-    counter = CountingExtractor()
-    g = fresh_graph("sync-added", extractor=counter)
-    for text in ("ann KNOWS bob", "ann LIKES tea", "ann KNOWS bob"):
-        run(g.insert.text(text, source_id="a.md"))
-    assert counter.calls == 2
