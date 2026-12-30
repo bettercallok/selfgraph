@@ -417,6 +417,7 @@ unexported GraphAccess: class
   .schemaUnsaved: boolean
   .seedIndex: Map<string, readonly [string | null, SeedDoc[] | null]>
   .answerIndex: Map<string, readonly [string | null, AnswerIndex]>
+  .relationTypes: Map<string, readonly [string | null, Set<string>]>
   .schedule: ScheduleHeld
   .telemetry: UsageReporter | null
   .adds_only: boolean
