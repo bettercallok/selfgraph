@@ -396,7 +396,7 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
         this.db.exec("PRAGMA page_size = 16384");
         whileLocked(() => this.db.exec("PRAGMA journal_mode = WAL"), this.busyMs);
         this.db.exec("PRAGMA synchronous = NORMAL");
-        this.db.exec("PRAGMA wal_autocheckpoint = 2048");
+        this.checkpointEvery(32);
         this.db.exec("PRAGMA cache_size = -16384");
         this.db.exec("PRAGMA secure_delete = ON");
       }
@@ -499,6 +499,16 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
 
   private rows(sql: string, params: readonly unknown[] | Props = []): CypherRow[] {
     return this.execute(sql, params) as CypherRow[];
+  }
+
+  /**
+   * Set how large the log grows before SQLite copies it into the file, whatever page size the file has.
+   *
+   * @param megabytes (number): the log size.
+   */
+  private checkpointEvery(megabytes: number): void {
+    const { page_size } = this.db.prepare("PRAGMA page_size").get() as { page_size: number };
+    this.db.exec(`PRAGMA wal_autocheckpoint = ${Math.floor((megabytes * 2 ** 20) / page_size)}`);
   }
 
   private read(sql: string, params: readonly unknown[] | Props = []): Promise<CypherRow[]> {
@@ -833,7 +843,7 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
       for (let i = 0; i < count; i++) {
         await super.transaction(async () => {
           await this.atomic(() => {
-            this.rows("PRAGMA wal_autocheckpoint = 4096");
+            this.checkpointEvery(64);
             const rows = this.rows(sql, [R_HAS_CHUNK, ns, BATCH, L_CHUNK]);
             this.dropWords(
               ns,
@@ -844,7 +854,7 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
               rows.filter((r) => r.doc != null),
             );
           });
-          this.rows("PRAGMA wal_autocheckpoint = 2048");
+          this.checkpointEvery(32);
           await new Promise((resolve) => setImmediate(resolve));
         });
       }
@@ -859,7 +869,7 @@ export class SQLiteStore extends AutoCommitStore implements GraphStore {
       if (exc instanceof TransientError || (exc instanceof StoreError && exc.code === "read_only_store")) return null;
       throw exc;
     } finally {
-      if (!this.closed) this.rows("PRAGMA wal_autocheckpoint = 2048");
+      if (!this.closed) this.checkpointEvery(32);
     }
   }
 

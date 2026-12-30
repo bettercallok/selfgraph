@@ -325,6 +325,17 @@ def _busy_ms(busy_timeout: float) -> int:
     return 2_147_483_647 if busy_timeout > 2_147_483.647 else int(round(busy_timeout * 1000))
 
 
+def _checkpoint_every(execute: Callable[[str], sqlite3.Cursor], megabytes: int) -> None:
+    """Set how large the log grows before SQLite copies it into the file, whatever page size the file has.
+
+    @param execute (Callable[[str], sqlite3.Cursor]): runs one statement on the connection.
+    @param megabytes (int): the log size.
+    @return (None): nothing.
+    """
+    pages = (megabytes << 20) // execute("PRAGMA page_size").fetchone()[0]
+    execute(f"PRAGMA wal_autocheckpoint = {pages}")
+
+
 def _connect(path: str, read_only: bool = False, busy_ms: int = 5000) -> sqlite3.Connection:
     """Open the store's one connection, on the worker thread that runs all its statements.
 
@@ -340,7 +351,7 @@ def _connect(path: str, read_only: bool = False, busy_ms: int = 5000) -> sqlite3
         conn.execute("PRAGMA page_size = 16384")
         _while_locked(lambda: conn.execute("PRAGMA journal_mode = WAL"), busy_ms)
         conn.execute("PRAGMA synchronous = NORMAL")
-        conn.execute("PRAGMA wal_autocheckpoint = 2048")
+        _checkpoint_every(conn.execute, 32)
         conn.execute("PRAGMA cache_size = -16384")
         conn.execute("PRAGMA secure_delete = ON")
     conn.row_factory = sqlite3.Row
@@ -786,7 +797,7 @@ class SQLiteStore(AutoCommitStore):
             "e.etype = ? LIMIT 1) AS version FROM (SELECT ns, id FROM passage_chunks_v2_dirty WHERE ns = ? LIMIT ?) d "
             "LEFT JOIN nodes n ON n.ns = d.ns AND n.id = d.id AND n.label = ?"
         )
-        self._execute("PRAGMA wal_autocheckpoint = 4096")
+        _checkpoint_every(self._execute, 64)
         try:
             with self._atomic():
                 rows = self._fetch(sql, (R_HAS_CHUNK, ns, _BATCH, L_CHUNK))
@@ -798,7 +809,7 @@ class SQLiteStore(AutoCommitStore):
             raise
         finally:
             if not self._closed:
-                self._execute("PRAGMA wal_autocheckpoint = 2048")
+                _checkpoint_every(self._execute, 32)
         return True
 
     def _write_words(self, ns: str, rows: list[tuple[str, str | None, str]]) -> None:
