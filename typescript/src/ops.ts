@@ -8952,7 +8952,7 @@ export async function currentVersions(runner: Runner, ns: string, sourceId: stri
 }
 
 /**
- * List the sources a stopped insert left part way: one of their versions is marked unfinished, or more than one is not replaced, linked or not.
+ * List the sources a stopped insert left part way: one of their versions is marked unfinished, or one is neither linked nor replaced beside another that is not replaced. Texts added to one source are all linked, so they do not count.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -8960,14 +8960,21 @@ export async function currentVersions(runner: Runner, ns: string, sourceId: stri
  * @return (Set<string>): the ids of those sources.
  */
 export async function stoppedSources(runner: Runner, ns: string, sourceIds: string[]): Promise<Set<string>> {
-  const once = new Set<string>();
   const stopped = new Set<string>();
+  const live = new Map<string, string[]>();
   for (const row of await nodesWhere(runner, ns, L_SOURCE_VERSION, "source_id", sourceIds)) {
     const id = String(row.source_id);
     if (row.unfinished) stopped.add(id);
-    if ((row.replaced_by ?? null) !== null) continue;
-    (once.has(id) ? stopped : once).add(id);
+    if ((row.replaced_by ?? null) === null) live.set(id, [...(live.get(id) ?? []), idOf(row)]);
   }
+  const loose = new Map<string, string>();
+  for (const [id, versions] of live)
+    if (versions.length > 1 && !stopped.has(id)) for (const version of versions) loose.set(version, id);
+  for (const to_in of batches([...loose.keys()])) {
+    const ends = { from_label: L_SOURCE, to_label: L_SOURCE_VERSION, type: R_HAS_VERSION, to_in };
+    for (const edge of await allEdges(runner, ns, ends)) loose.delete(edge.to_id);
+  }
+  for (const id of loose.values()) stopped.add(id);
   return stopped;
 }
 

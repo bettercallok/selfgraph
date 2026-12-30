@@ -585,7 +585,7 @@ export interface Provenance {
   held_facts?: HeldFact[];
   sizes?: [number, number] | null;
   progress?: ((done: number, total: number) => unknown) | null;
-  /** Given by code.index and by a text that replaces its source: whether an earlier run stopped while writing this source. Its versions are marked unfinished while written, and their evidence goes out before the facts, so the next run finds what a stopped one left, retires what the source no longer states, and counts again. */
+  /** Given by code.index: whether an earlier run stopped while writing this source; without it, a replacing insert reads that from the stored versions. A replacing version is marked unfinished while written, and its evidence goes out before the facts, so the next write finds what a stopped one left, retires what the source no longer states, and counts again. */
   stopped?: boolean;
 }
 
@@ -705,14 +705,16 @@ async function sourceState(
 ): Promise<[Set<string>, boolean, Set<string>, boolean]> {
   const replaced = source.replace_source ? source.source_id : null;
   const prior = replaced === null ? new Set<string>() : await ops.sourceTargets(tx, ns, replaced);
-  if (source.stopped) await ops.recountSources(tx, ns, [...prior].sort(comparePy));
-  const tracked = source.stopped !== undefined;
+  const stopped =
+    source.stopped ?? (replaced === null ? undefined : (await ops.stoppedSources(tx, ns, [replaced])).size > 0);
+  if (stopped) await ops.recountSources(tx, ns, [...prior].sort(comparePy));
+  const tracked = stopped !== undefined;
   const plain = source.restated && source.fingerprint == null && !check.judged && !check.caps.size && !prior.size;
   if (plain && !(resolution && changedFacts(resolution))) {
     if (await ops.firstStatement(tx, ns, replaced, facts, source.warnings))
       return [prior, true, new Set(), tracked && !tx.holdWrites];
   }
-  const returned = await ops.returnedTargets(tx, ns, replaced, source.stopped ? new Set() : prior, facts);
+  const returned = await ops.returnedTargets(tx, ns, replaced, stopped ? new Set() : prior, facts);
   const id = source.source_id;
   if (!source.replace_source && id !== null) {
     const version = await insertVersion(tx, ns, id, source.parsed_text, source.sizes ?? null, check.given, false);
@@ -1245,13 +1247,36 @@ export class Insert {
   }
 
   /**
-   * Pick the sources that hold what a stopped insert left, which the next replacing insert has to clear.
+   * Pick the sources that hold what a stopped insert left, which only another write clears.
    *
    * @param sourceIds (string[]): the source ids.
    * @return (Promise<Set<string>>): the ids of those sources.
    */
   private stopped(sourceIds: string[]): Promise<Set<string>> {
     return this.graph.read((store, ns) => ops.stoppedSources(store, ns, sourceIds));
+  }
+
+  /**
+   * Read the only current version of each of many sources, without the sources a stopped insert left part way.
+   *
+   * @param sourceIds (string[]): the source ids.
+   * @return (Promise<Map<string, Props>>): the version node of each source that has exactly one, by source id.
+   */
+  private async wholeVersions(sourceIds: string[]): Promise<Map<string, Props>> {
+    const single = await this.graph.read((store, ns) => ops.onlyCurrentVersions(store, ns, sourceIds));
+    for (const id of await this.stopped([...single.keys()])) single.delete(id);
+    return single;
+  }
+
+  /**
+   * Tell whether a source holds nothing a stopped insert left.
+   *
+   * @param sourceId (string): the source id.
+   * @param known (boolean): wholeVersions listed it, and nothing was written since.
+   * @return (Promise<boolean>): true when it does not have to be written again.
+   */
+  private async isWhole(sourceId: string, known: boolean): Promise<boolean> {
+    return known || !(await this.stopped([sourceId])).size;
   }
 
   /**
@@ -1422,13 +1447,12 @@ export class Insert {
     );
     const tier = this.tierOf(extractor);
     const settings = fingerprint(extractor, tier, chunking, sizes);
-    const stopped = replaceSource ? (await this.stopped([sourceId])).size > 0 : undefined;
     if (!force) {
       const version = ids.textVersionId(sourceId, text, sizes);
       const [current, stored] = await this.storedVersion(sourceId, version);
       const held = replaceSource ? current.length === 1 && current[0] === version : current.includes(version);
       const same = deepEqual(versionFields(options.metadata ?? null, eventTime), appliedFields(stored));
-      if (held && same && !stopped && fresh(stored, settings))
+      if (held && same && fresh(stored, settings) && (await this.isWhole(sourceId, !replaceSource)))
         return unchanged(sourceId, version, replaceSource ? await this.kept(sourceId) : null);
     }
     const document: ParsedDocument = { text, media_type: "text/plain", metadata: { ...(options.metadata ?? {}) } };
@@ -1466,7 +1490,6 @@ export class Insert {
         held_titles: extractor instanceof LLMExtractor ? extractor.heldTitles : new Set(),
         held_facts: extractor instanceof LLMExtractor ? extractor.heldFacts : [],
         sizes,
-        stopped,
       },
       activeSchema,
       options.schema_mode ?? null,
@@ -1598,7 +1621,6 @@ export class Insert {
     const held = blank.length ? await this.graph.read((store, ns) => heldSources(store, ns, blank)) : new Set();
     let digests = new Map<string, string>();
     let single = new Map<string, Props>();
-    let stopped = new Set<string>();
     for (const [index, sourceId] of given.entries()) {
       if (index % SYNC_PAGE === 0) {
         digests = new Map();
@@ -1608,8 +1630,7 @@ export class Insert {
         }
         const listed = [...digests.keys()];
         if (!force) {
-          single = await this.graph.read((store, ns) => ops.onlyCurrentVersions(store, ns, listed));
-          stopped = await this.stopped(listed);
+          single = await this.wholeVersions(listed);
         }
       }
       const text = ids.normalizeSourceText(sources[sourceId]!);
@@ -1632,7 +1653,8 @@ export class Insert {
       const [current, stored]: [string[], Props | null] =
         only?.id === version ? [[version], only] : await this.storedVersion(sourceId, version);
       const same = current.length === 1 && current[0] === version;
-      if (old === null && same && !force && !stopped.has(sourceId) && unchanged(sourceId, stored)) {
+      const kept = old === null && same && !force && unchanged(sourceId, stored);
+      if (kept && (await this.isWhole(sourceId, stored === only))) {
         entry(sourceId, "unchanged", version);
         continue;
       }

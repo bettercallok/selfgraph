@@ -8344,8 +8344,9 @@ async def current_versions(runner: GraphPrimitives, ns: str, source_id: str) -> 
 
 
 async def stopped_sources(runner: GraphPrimitives, ns: str, source_ids: list[str]) -> set[str]:
-    """List the sources a stopped insert left part way: one of their versions is marked unfinished, or more than one is
-    not replaced, linked or not.
+    """List the sources a stopped insert left part way: one of their versions is marked unfinished, or one is neither
+    linked nor replaced beside another that is not replaced. Texts added to one source are all linked, so they do not
+    count.
 
     @param runner (GraphPrimitives): graph runner.
     @param ns (str): namespace.
@@ -8353,9 +8354,12 @@ async def stopped_sources(runner: GraphPrimitives, ns: str, source_ids: list[str
     @return (set[str]): the ids of those sources.
     """
     rows = await _nodes_where(runner, ns, L_SOURCE_VERSION, "source_id", source_ids)
+    stopped = {row["source_id"] for row in rows if row.get("unfinished")}
     held = Counter(row["source_id"] for row in rows if row.get("replaced_by") is None)
-    marked = {row["source_id"] for row in rows if row.get("unfinished")}
-    return marked | {source_id for source_id, count in held.items() if count > 1}
+    several = {source_id for source_id, count in held.items() if count > 1} - stopped
+    loose = {r["id"]: r["source_id"] for r in rows if r["source_id"] in several and r.get("replaced_by") is None}
+    links = await _edges_into(runner, ns, L_SOURCE, L_SOURCE_VERSION, "to_in", list(loose), type=R_HAS_VERSION)
+    return stopped | {loose[version] for version in loose.keys() - {edge["to_id"] for edge in links}}
 
 
 async def only_current_versions(runner: GraphPrimitives, ns: str, source_ids: list[str]) -> dict[str, dict]:

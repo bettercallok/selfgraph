@@ -330,13 +330,13 @@ class Insert:
         )
         tier = self._tier(extractor)
         fingerprint = _fingerprint(extractor, tier, chunking, sizes)
-        stopped = bool(await self._stopped([source_id])) if replace_source else None
         if not force:
             version = text_version_id(source_id, text, sizes)
             current, stored = await self._version(source_id, version)
             held = current == [version] if replace_source else version in current
             same = version_fields(metadata, event_time) == applied_fields(stored)
-            if held and same and not stopped and _fresh(stored, fingerprint):
+            whole = held and same and _fresh(stored, fingerprint)
+            if whole and not (replace_source and await self._stopped([source_id])):
                 return _unchanged(source_id, version, await self._kept(source_id) if replace_source else None)
         document = ParsedDocument(text=text, media_type="text/plain", metadata=dict(metadata or {}))
         facts, found, hidden = _masked(await self._extract(extractor, document), rules)
@@ -377,7 +377,6 @@ class Insert:
             held_titles=extractor.held_titles if isinstance(extractor, LLMExtractor) else frozenset(),
             held_facts=extractor.held_facts if isinstance(extractor, LLMExtractor) else (),
             sizes=sizes,
-            stopped=stopped,
         )
 
     async def _llm_facts(
@@ -405,15 +404,18 @@ class Insert:
         @param rules (Redactor | None): the rules that mask a text, or None to keep it.
         @param force (bool): whether every source is extracted again, so no version is read.
         @return (tuple[dict[str, str], dict[str, dict]]): the masked text of each source that is not blank, and the
-            version node of each that has exactly one current version.
+            version node of each that has exactly one current version and nothing a stopped insert left.
         """
         masked = {k: text if rules is None else rules.mask(text)[0] for k, text in page if text.strip()}
         if force:
             return masked, {}
-        return masked, await _ops.only_current_versions(await self._c._reader(), self._c.namespace, list(masked))
+        single = await _ops.only_current_versions(await self._c._reader(), self._c.namespace, list(masked))
+        for source_id in await self._stopped(list(single)):
+            del single[source_id]
+        return masked, single
 
     async def _stopped(self, source_ids: list[str]) -> set[str]:
-        """Pick the sources that hold what a stopped insert left, which the next replacing insert has to clear.
+        """Pick the sources that hold what a stopped insert left, which only another write clears.
 
         @param source_ids (list[str]): the source ids.
         @return (set[str]): the ids of those sources.
@@ -611,12 +613,10 @@ class Insert:
             held = await _held_sources(await self._c._reader(), ns, blank) if blank else set()
             masked_texts: dict[str, str] = {}
             single: dict[str, dict] = {}
-            stopped: set[str] = set()
             for position, (source_id, text) in enumerate(given, 1):
                 if position % _SYNC_PAGE == 1:
                     page = given[position - 1 : position - 1 + _SYNC_PAGE]
                     masked_texts, single = await self._sync_page(page, rules, force)
-                    stopped = set() if force else await self._stopped(list(masked_texts))
                 if not text.strip():
                     if source_id in held:
                         single.clear()
@@ -628,9 +628,11 @@ class Insert:
                 masked = masked_texts[source_id]
                 version = text_version_id(source_id, masked, sizes)
                 old = moves.get(source_id)
-                current, stored = await self._version(source_id, version, single.get(source_id))
+                only = single.get(source_id)
+                current, stored = await self._version(source_id, version, only)
                 same = current == [version]
-                if old is None and same and not force and source_id not in stopped and fresh(source_id, stored):
+                whole = old is None and same and not force and fresh(source_id, stored)
+                if whole and (stored is only or not await self._stopped([source_id])):
                     synced.append(SyncedSource(source_id=source_id, status="unchanged", source_version=version))
                     continue
                 if dry_run and old is None:

@@ -9,6 +9,7 @@ import {
   ValidationError,
 } from "../src/index.js";
 import { currentVersions, storedSchema, syncedSources } from "../src/ops.js";
+import * as provenance from "../src/provenance.js";
 import { countStoreWrites, forEachStore, freshGraphs, type StoreSpec, storeCalls } from "./helpers.js";
 
 const failing = vi.hoisted(() => ({ op: null as string | null }));
@@ -30,6 +31,7 @@ vi.mock("../src/ops.js", async (original) => {
     ...ops,
     upsertRelations: crashing("upsertRelations", ops.upsertRelations),
     upsertPreferences: crashing("upsertPreferences", ops.upsertPreferences),
+    replaceSource: crashing("replaceSource", ops.replaceSource),
   };
 });
 
@@ -120,19 +122,23 @@ const statuses = (result: SyncResult) => Object.fromEntries(result.sources.map((
 function suite(spec: StoreSpec): void {
   const open = freshGraphs(spec, "sync");
 
-  it.skipIf(spec.transactional).each(["sync", "text"])(
+  it.skipIf(spec.transactional).each(["sync", "text", "given", "facts"])(
     "2238 leaves nothing of an edit cut off at any write and then reverted (%s)",
     async (via) => {
       const [text, edit] = ["ann WORKS_AT acme", "ann WORKS_AT globex"];
       const written = async () => {
         const counter = countingExtractor();
         const g = open({ extractor: counter });
-        await g.insert.sync({ "a.md": text, "b.md": "bob LIKES tea" });
+        await g.insert.sync({ "b.md": "bob LIKES tea" });
+        await put(g, text);
         return [g, counter] as const;
       };
       const put = async (g: SelfGraph, given: string): Promise<Record<string, string>> => {
         if (via === "sync") return statuses(await g.insert.sync({ "a.md": given, "b.md": "bob LIKES tea" }));
-        await g.insert.text(given, { source_id: "a.md", replace_source: true });
+        const options = { source_id: "a.md", replace_source: true };
+        const facts = await countingExtractor().extract({ text: given } as never);
+        if (via === "facts") await g.insert.facts(facts, options);
+        else await g.insert.text(given, via === "given" ? { ...options, facts } : options);
         return { "b.md": "unchanged" };
       };
       const state = async (g: SelfGraph) => {
@@ -152,9 +158,10 @@ function suite(spec: StoreSpec): void {
         await countStoreWrites(g, cut, async () => {
           await put(g, edit).catch((exc: Error) => expect(exc.message, at).toContain("connection lost"));
         });
-        const left = JSON.stringify(await state(g)) !== JSON.stringify(clean);
-        const planned = statuses(await g.insert.sync({ "a.md": text }, { dry_run: true }));
-        if (left) expect(planned["a.md"], at).not.toBe("unchanged");
+        if (via === "sync" && JSON.stringify(await state(g)) !== JSON.stringify(clean)) {
+          const planned = statuses(await g.insert.sync({ "a.md": text }, { dry_run: true }));
+          expect(planned["a.md"], at).not.toBe("unchanged");
+        }
         const reverted = await put(g, text);
         expect(await state(g), at).toEqual(clean);
         expect(reverted["b.md"], at).toBe("unchanged");
@@ -165,6 +172,58 @@ function suite(spec: StoreSpec): void {
     },
     600_000,
   );
+
+  it.skipIf(spec.transactional)("2238 clears an edit cut off while the sync extracts an earlier source", async () => {
+    const counter = countingExtractor();
+    const g: SelfGraph = open({
+      extractor: {
+        extract: async (document) => {
+          if (document.text === "ann KNOWS bob") {
+            const record = provenance.recordSource;
+            vi.spyOn(provenance, "recordSource").mockImplementationOnce(async (...args) => {
+              await record(...args);
+              throw new Error("connection lost");
+            });
+            const edit = g.insert.text("carl LIKES tea", { source_id: "z.md", replace_source: true });
+            await expect(edit).rejects.toThrow("connection lost");
+          }
+          return counter.extract(document);
+        },
+      },
+    });
+    await g.insert.sync({ "z.md": "carl KNOWS dan" });
+    const again = await g.insert.sync({ "a.md": "ann KNOWS bob", "z.md": "carl KNOWS dan" });
+    expect(statuses(again)).toEqual({ "a.md": "added", "z.md": "updated" });
+    const passages = (await g.search("carl", { kinds: ["passage"] })).hits.map((h) => h.passage!);
+    expect(passages.filter((p) => p.source_id === "z.md").map((p) => p.text)).toEqual(["carl KNOWS dan"]);
+  });
+
+  it.skipIf(spec.transactional)("2238 counts only a stopped edit as one among texts added to a source", async () => {
+    const schema = { relations: [{ type: "WORKS_AT", from: { max_count: 1 } }] };
+    const g = open({ extractor: countingExtractor(), schema, contradiction: "supersede" });
+    const added = [
+      ["a.md", "ann WORKS_AT acme"],
+      ["a.md", "ann KNOWS bob"],
+      ["b.md", "ann WORKS_AT globex"],
+    ] as const;
+    for (const [source_id, text] of added) await g.insert.text(text, { source_id });
+    const current = async () => (await g.relations.list()).items.map((r) => `${r.type} ${r.to_entity}`).sort();
+    const held = ["KNOWS thing:bob", "WORKS_AT thing:globex"];
+    const options = { source_id: "a.md", replace_source: true };
+    const whole = "ann WORKS_AT acme\nann KNOWS bob";
+    expect(await current()).toEqual(held);
+    await g.insert.text(whole, options);
+    expect(await current()).toEqual(held);
+    failing.op = "replaceSource";
+    try {
+      await expect(g.insert.text("ann LIKES tea", options)).rejects.toThrow("crash mid-write");
+    } finally {
+      failing.op = null;
+    }
+    expect(await current()).toContain("LIKES thing:tea");
+    await g.insert.text(whole, options);
+    expect(await current()).not.toContain("LIKES thing:tea");
+  });
 
   it("extracts and writes nothing on a second sync of the same text", async () => {
     const counter = countingExtractor();
