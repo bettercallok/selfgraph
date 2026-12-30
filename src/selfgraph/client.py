@@ -2176,6 +2176,7 @@ class SelfGraph:
         guard: Callable[[GraphPrimitives], Awaitable[None]] | None = None,
         progress: Callable[[int, int], object] | None = None,
         stopped: bool | None = None,
+        waits: bool = False,
     ) -> InsertResult:
         """Validate and write facts, with optional source provenance, in one store transaction.
 
@@ -2214,6 +2215,7 @@ class SelfGraph:
         @param stopped (bool | None): given by code.index, whether an earlier run stopped while writing this source,
             else None. Its versions are marked unfinished while written, and their evidence goes out before the facts,
             so the next run finds what a stopped one left, retires what the file no longer states, and counts again.
+        @param waits (bool): the text is saved without its facts, which a later build writes.
         @return (InsertResult): the insert result.
         """
         await self._ensure_ready()
@@ -2313,7 +2315,7 @@ class SelfGraph:
             restates = restated and before is not None
 
             incomplete = any(w.code == "extraction_partial_failure" and w.chunk_id is not None for w in warnings)
-            completes = not incomplete and before is not None and bool(before.get("incomplete"))
+            completes = not (incomplete or waits) and before is not None and _ops.failed_in_part(before)
             if source_id is not None:
                 source_version, base_evidence, recorded = await record_source(
                     tx,
@@ -2329,6 +2331,7 @@ class SelfGraph:
                     sizes=sizes,
                     version=version,
                     unfinished=tracked,
+                    waits=waits,
                 )
 
             await _ops.preserve_entity_writes(
@@ -2357,6 +2360,9 @@ class SelfGraph:
                 via=None
                 if resolution is None
                 else {eid: [list(s)] * len(stating) for eid, s in resolution.entity_via.items()},
+                values=None
+                if resolution is None
+                else {eid: [said] * len(stating) for eid, said in resolution.entity_stated.items()},
                 marks=await candidate_marks(tx, ns, resolution) if resolution and source_id is not None else None,
                 sourced=source_id is not None,
                 first=fresh and generated,
@@ -2530,8 +2536,8 @@ class SelfGraph:
             )
             if source_id is not None and source_version is not None:
                 fields = version_fields(metadata, default_event_time)
-                partly = incomplete or withheld
-                await link_version(tx, ns, source_id, source_version, fingerprint, partly, fields, recorded)
+                part = incomplete or withheld
+                await link_version(tx, ns, source_id, source_version, fingerprint, part, fields, waits, recorded)
             _log.debug(
                 "inserted %d entities, %d relations, %d preferences, %d decisions (source=%s)",
                 len(resolved.entities),
