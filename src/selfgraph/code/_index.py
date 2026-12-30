@@ -503,6 +503,7 @@ class Code:
                 "subfolder or a file:// URL of the same code is indexed; index the earlier root to keep them"
             )
             warnings.append(InsertWarning(code="code_root_changed", message=message))
+        counts = len(found.files), len(facts)
         track: list[Any] = [gen_before, True, False, self._c]
         tok = _ops._GEN_TRACK.set(track)
         try:
@@ -537,7 +538,7 @@ class Code:
             warnings=warnings,
             totals=_totals(files, skipped, calls),
         )
-        await save_cache(self._c, (digest, track[0], track[1], track[2]), (len(found.files), len(facts)), result)
+        await save_cache(self._c, (digest, track[0], track[1], track[2]), counts, result)
         return result
 
     @counted("code.commits")
