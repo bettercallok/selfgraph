@@ -14,6 +14,7 @@ under Unreleased here.
 
 - `extraction="off"` on the graph stores texts with their passages and extracts nothing, to load many documents fast (#2085).
 - `readiness` and `check_readiness` report the graph's `tiers`, and the memory block that `selfgraph install` writes tells agents to check them before the first save (#1774).
+- A store can offer `hold_writes` (`holdWrites`) to commit a whole write group at once, as `KuzuStore` and `LadybugStore` do, and `upsert_typed_nodes` (`upsertTypedNodes`) to take the nodes of several types in one call, as they and `SQLiteStore` do (#2136).
 
 ### Changed
 

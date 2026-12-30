@@ -222,7 +222,7 @@ class Writes extends Array<readonly [string, Record<string, unknown>]> {
  * Join the held statements between two that must keep their place: a deletion, an update, or one written alone, and a merge of an edge that an earlier merge wrote with is_current null where this one has a value, or the reverse.
  *
  * @param writes (Array<[string, Row]>): the statements and their parameters, in order.
- * @return (Array<[string, Record<string, unknown>]>): fewer statements that leave the same graph.
+ * @return (Array<[string, Record<string, unknown>]>): fewer statements that leave the same graph, except for an edge joined keeps.
  */
 function grouped(writes: ReadonlyArray<readonly [string, Row]>): Array<[string, Row]> {
   const done: Array<[string, Row]> = [];
@@ -246,10 +246,10 @@ function grouped(writes: ReadonlyArray<readonly [string, Row]>): Array<[string, 
 /**
  * Join the held statements that differ only in their rows or labels, since every edge statement scans the node table once for its endpoints. Rows with a null is_current stay apart, so every statement binds one type per column.
  *
- * Nodes go first and merged edges last, so an edge finds its endpoints and a merge finds an edge created before it.
+ * Nodes go first and merged edges last, so an edge finds its endpoints and a merge finds an edge created before it. An edge written before its endpoints may so be kept, where a group that holds nothing drops it.
  *
  * @param writes (Array<[string, Record<string, unknown>]>): the statements and their parameters, in order.
- * @return (Array<[string, Record<string, unknown>]>): fewer statements that leave the same graph.
+ * @return (Array<[string, Record<string, unknown>]>): fewer statements that leave the same graph, except for an edge joined keeps.
  */
 function joined(writes: Array<[string, Row]>): Array<[string, Row]> {
   const groups = new Map<string, [string, Row, Row[]]>();

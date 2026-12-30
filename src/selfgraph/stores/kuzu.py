@@ -315,7 +315,7 @@ def _grouped(writes: list[tuple[str, dict]]) -> list[tuple[str, dict]]:
     and a merge of an edge that an earlier merge wrote with is_current null where this one has a value, or the reverse.
 
     @param writes (list[tuple[str, dict]]): the statements and their parameters, in order.
-    @return (list[tuple[str, dict]]): fewer statements that leave the same graph.
+    @return (list[tuple[str, dict]]): fewer statements that leave the same graph, except for an edge _joined keeps.
     """
     done: list[tuple[str, dict]] = []
     run: list[tuple[str, dict]] = []
@@ -337,10 +337,11 @@ def _joined(writes: list[tuple[str, dict]]) -> list[tuple[str, dict]]:
     node table once for its endpoints.
 
     Nodes go first and merged edges last, so an edge finds its endpoints and a merge finds an edge created before it.
+    An edge written before its endpoints may so be kept, where a group that holds nothing drops it.
     Rows with a null is_current stay apart, so every statement binds one type per column.
 
     @param writes (list[tuple[str, dict]]): the statements and their parameters, in order.
-    @return (list[tuple[str, dict]]): fewer statements that leave the same graph.
+    @return (list[tuple[str, dict]]): fewer statements that leave the same graph, except for an edge _joined keeps.
     """
     groups: dict[tuple, tuple[str, dict, list[dict]]] = {}
     for query, params in writes:

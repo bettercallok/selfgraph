@@ -1158,8 +1158,9 @@ write. From then on the store keeps the writes, with deletions and updates in th
 order, and commits them together when the transaction ends, or drops them when it
 fails. A group that holds more than 64 MB is committed in parts as it goes, so if it
 fails later, the parts committed before stay. A raw Cypher statement still runs at
-once. Reads until then return the graph as it was before those writes. `KuzuStore`
-and `LadybugStore` implement it.
+once. Reads until then return the graph as it was before those writes. An edge
+written before its endpoints in the same group may be kept, where a group that holds
+nothing drops it. `KuzuStore` and `LadybugStore` implement it.
 
 Transaction writers may implement `lock_nodes` (`lockNodes`) to acquire locks in
 the supplied order, and `lock_and_get_node` (`lockAndGetNode`) to return properties
