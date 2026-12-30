@@ -5,9 +5,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
-from helpers import fresh_graph, mcp_session, run
+from helpers import KUZU, EmbeddedStore, fresh_graph, mcp_session, run
 
-from selfgraph import ValidationError
+from selfgraph import SelfGraph, ValidationError, _ops, client
 from selfgraph.cli import _code_watch, build_parser, dispatch
 from selfgraph.errors import install_command
 
@@ -36,6 +36,85 @@ def statuses(result) -> dict[str, str]:
     @return (dict[str, str]): each path that is not unchanged, with its status.
     """
     return {f.path: f.status for f in result.files if f.status != "unchanged"}
+
+
+@pytest.mark.skipif(not KUZU, reason="requires an embedded auto-commit store")
+@pytest.mark.parametrize("point", ["record_source", "link_version"])
+def test_interrupted_code_index_retries_unlinked_version(tmp_path, monkeypatch, point):
+    root = tree(tmp_path / "app", {"a.py": "def twice(x):\n    return x * 2\n"})
+    path = str(tmp_path / "graph")
+    record = client.record_source
+
+    async def interrupt(*args, **kwargs):
+        if point == "record_source":
+            await record(*args, **kwargs)
+        raise RuntimeError("interrupted index")
+
+    async def scenario():
+        with monkeypatch.context() as patch:
+            patch.setattr(client, point, interrupt)
+            async with SelfGraph(EmbeddedStore(path)) as graph:
+                with pytest.raises(RuntimeError, match="interrupted index"):
+                    await graph.code.index(root)
+
+        async with SelfGraph(EmbeddedStore(path)) as graph:
+            assert await _ops.current_versions(graph.store, graph.namespace, "a.py") == []
+            tree(root, {"b.py": "def other():\n    pass\n"})
+            retry = await graph.code.index(root)
+            assert statuses(retry) == {"a.py": "added", "b.py": "added"}
+            version = retry.files[0].source_version
+            assert await _ops.current_versions(graph.store, graph.namespace, "a.py") == [version]
+            source = await graph.sources.get("a.py")
+            assert source and (len(source.versions), source.entities, source.relations) == (1, 2, 1)
+            assert [f.status for f in (await graph.code.index(root)).files] == ["unchanged", "unchanged"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(not KUZU, reason="requires an embedded auto-commit store")
+def test_a_file_deleted_after_an_interrupted_index_is_retired(tmp_path, monkeypatch):
+    root = tree(tmp_path / "app", {"b.py": "def other():\n    pass\n"})
+    path = str(tmp_path / "graph")
+    record = client.record_source
+
+    async def interrupt(*args, **kwargs):
+        raise RuntimeError("interrupted index")
+
+    async def record_then_interrupt(*args, **kwargs):
+        await record(*args, **kwargs)
+        raise RuntimeError("interrupted index")
+
+    async def scenario():
+        async with SelfGraph(EmbeddedStore(path)) as graph:
+            await graph.code.index(root)
+
+        for name, point, stop in [
+            ("b.py", "record_source", record_then_interrupt),
+            ("a.py", "link_version", interrupt),
+        ]:
+            tree(root, {name: "def twice(x):\n    return x * 2\n"})
+            with monkeypatch.context() as patch:
+                patch.setattr(client, point, stop)
+                async with SelfGraph(EmbeddedStore(path)) as graph:
+                    with pytest.raises(RuntimeError, match="interrupted index"):
+                        await graph.code.index(root)
+
+            (Path(root) / name).unlink()
+            async with SelfGraph(EmbeddedStore(path)) as graph:
+                assert len((await graph.relations.list(from_entity=f"file:{name}")).items) == 1
+                assert statuses(await graph.code.index(root)) == {name: "removed"}
+                assert (await graph.relations.list(from_entity=f"file:{name}")).items == []
+                assert statuses(await graph.code.index(root)) == {}
+
+        async with SelfGraph(EmbeddedStore(path)) as graph:
+            with monkeypatch.context() as patch:
+                patch.setattr(client, "link_version", interrupt)
+                stopped = await graph.insert.sync({"note.md": "Ann works at Acme."})
+            assert [s.status for s in stopped.sources] == ["failed"]
+            emptied = await graph.insert.sync({"note.md": ""})
+            assert [(s.source_id, s.status) for s in emptied.sources] == [("note.md", "removed")]
+
+    asyncio.run(scenario())
 
 
 def test_a_second_run_over_unchanged_files_writes_nothing():
@@ -128,6 +207,52 @@ def test_a_case_only_rename_retires_the_old_path(tmp_path, remove_missing):
     assert current(g, "CALLS") == []
     assert len(current(g, "CONTAINS")) == 2
     assert statuses(run(g.code.index(str(root)))) == {}
+
+
+def test_a_file_with_merge_conflict_markers_is_skipped_and_keeps_its_last_index(tmp_path):
+    root = tree(tmp_path, {"a.py": "def f():\n    return 1\n"})
+    g = fresh_graph("code-conflict")
+    run(g.code.index(str(root)))
+    conflict = "<<<<<<< HEAD\ndef f():\n    return 1\n=======\ndef f():\n    return 2\n>>>>>>> other\n"
+    (root / "a.py").write_text("x = 1\n" + conflict, encoding="utf-8")
+    result = run(g.code.index(str(root)))
+    skip = ("a.py", "merge_conflict", "line 2 starts a merge conflict; resolve it and index again")
+    assert ([(s.path, s.reason, s.message) for s in result.skipped], statuses(result), result.notices) == (
+        [skip],
+        {},
+        [],
+    )
+    assert current(g, "CONTAINS") == [("file:a.py", "function:a.py:f")]
+
+
+def test_a_conflicted_file_keeps_its_ids_from_a_path_that_differs_only_in_case(tmp_path):
+    root = tree(tmp_path, {"Util.py": "def f():\n    return 1\n"})
+    if (root / "util.py").exists():
+        pytest.skip("the file system ignores case")
+    (root / "util.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    g = fresh_graph("code-twin")
+    run(g.code.index(str(root)))
+    held = [("file:util.py", "function:util.py:f"), ("file:util.py#2", "function:util.py#2:f")]
+    assert current(g, "CONTAINS") == held
+    (root / "Util.py").write_text("<<<<<<< HEAD\n=======\n>>>>>>> other\n", encoding="utf-8")
+    (root / "util.py").write_text("\n\ndef f():\n    return 3\n", encoding="utf-8")
+    assert statuses(run(g.code.index(str(root)))) == {"util.py": "updated"}
+    assert current(g, "CONTAINS") == held
+    places = [run(g.entities.get(eid)).properties for _, eid in held]
+    assert [(p["path"], p["line"]) for p in places] == [("Util.py", 1), ("util.py", 3)]
+
+
+def test_a_run_that_retires_every_file_an_earlier_root_indexed_warns(tmp_path):
+    root = tree(tmp_path / "app", {"a.py": "x = 1\n", "src/b.py": "y = 2\n"})
+    g = fresh_graph("code-root")
+    assert "code_root_changed" not in [w.code for w in run(g.code.index(str(root))).warnings]
+    narrowed = run(g.code.index(str(root / "src")))
+    assert statuses(narrowed) == {"a.py": "removed", "b.py": "added", "src/b.py": "removed"}
+    assert [w.message for w in narrowed.warnings if w.code == "code_root_changed"] == [
+        "every file an earlier run indexed is retired, 2 in all, as when a subfolder or a file:// URL of the same "
+        "code is indexed; index the earlier root to keep them"
+    ]
+    assert "code_root_changed" not in [w.code for w in run(g.code.index(str(root / "src"))).warnings]
 
 
 def test_a_source_another_insert_stored_under_a_code_path_is_never_retired(tmp_path):
@@ -277,6 +402,8 @@ def test_retirements_warn_once_per_file_and_the_result_has_run_totals(tmp_path):
     assert result.totals.model_dump() == {
         "files": {"added": 1, "updated": 1, "unchanged": 0, "removed": 1},
         "skipped": 0,
+        "skipped_by_reason": {},
+        "calls": {"resolved": 0, "unresolved": 0},
         "entities": 4,
         "relations": 2,
         "retired": 7,
@@ -340,6 +467,68 @@ def test_cli_code_index_cuts_only_the_json_and_text_lists_every_changed_file(tmp
     assert [f["path"] for f in json.loads(capsys.readouterr().out)["files"]] == paths[:50]
 
 
+def test_totals_count_skips_by_reason_and_resolved_calls(tmp_path):
+    a = "def used():\n    pass\n\n\ndef go(service):\n    used()\n    service.save()\n"
+    root = tree(tmp_path, {"a.py": a, "Page.vue": "<template/>\n", "big.py": "x = 1\n" * 50})
+    result = run(fresh_graph("code-totals").code.index(str(root), limits={"file_bytes": 100}))
+    assert result.totals.skipped_by_reason == {"too_large": 1, "unsupported": 1}
+    assert result.totals.calls == {"resolved": 1, "unresolved": 1}
+
+
+def test_a_property_that_no_longer_applies_is_cleared_on_the_next_run(tmp_path):
+    app = "def go():\n    save()\n"
+    root = tree(tmp_path, {"a.py": app, "r.js": 'export function setup(app) {\n  app.get("/x", setup);\n}\n'})
+    (root / "b.py").write_text("class Store:\n    def save(self):\n        pass\n", encoding="utf-8")
+    g = fresh_graph("code-lapsed")
+    run(g.code.index(str(root)))
+
+    def stated(rtype):
+        rels = run(g.relations.list(type=rtype, limit=10)).items
+        [found] = [r.properties for r in rels if r.to_entity in ("callsite:a.py:save", "endpoint:get-/x")]
+        return found
+
+    def codes():
+        return [n.code for n in run(g.code.impact("method:b.py:store.save")).notices]
+
+    assert stated("CALL_SITE") == {"lines": [2], "unresolved": 1}
+    assert (stated("EXPOSES"), codes()) == ({"lines": [2], "resolution": "scope"}, ["unresolved_calls"])
+    (root / "a.py").write_text(app + "\n\ndef save():\n    pass\n", encoding="utf-8")
+    (root / "r.js").write_text('export function setup(app) {\n  app.get("/x", () => 1);\n}\n', encoding="utf-8")
+    run(g.code.index(str(root)))
+    assert stated("CALL_SITE") == {"lines": [2]}
+    assert (stated("EXPOSES"), codes()) == ({"lines": [2]}, [])
+    assert run(g.code.index(str(root))).totals.files["unchanged"] == 3
+
+
+def test_grammar_missing_names_each_skipped_language_when_another_was_parsed(tmp_path, monkeypatch):
+    root = tree(tmp_path, {"a.py": "def a():\n    pass\n", "b.rb": "def b\nend\n", "c.rb": "def c\nend\n"})
+    monkeypatch.setattr("selfgraph.code._index.available", lambda language: language == "python")
+    result = run(fresh_graph("code-grammar").code.index(str(root)))
+    assert statuses(result) == {"a.py": "added"}
+    assert [(w.code, w.message) for w in result.warnings] == [
+        (
+            "grammar_missing",
+            "no grammar is installed for Ruby (2 files), so these files were not parsed; install them with "
+            f"{install_command('code')} in Python, or npm install web-tree-sitter tree-sitter-ruby in TypeScript",
+        )
+    ]
+
+
+def test_cli_code_index_notes_notices_and_unparsed_sources_once_and_when_watched(tmp_path, capsys):
+    root = tree(tmp_path, {"a.py": "def broken(:\n", "b.ipynb": "{}\n", "c.swift": "func c() {}\n", "d.png": ""})
+    argv = ["code", "index", str(root)]
+    run(dispatch(fresh_graph("code-notes"), build_parser().parse_args(["--output", "text", *argv])))
+    out, err = capsys.readouterr()
+    assert out.splitlines()[-1].startswith("1 file: 1 added, 3 skipped (2 unsupported, 1 no_grammar);")
+    notes = [line for line in err.splitlines() if line.startswith("note: ")]
+    assert [line.split(": line")[0] for line in notes[:1]] == ["note: a.py: 1 notice"]
+    assert notes[1:] == ["note: 2 source files not indexed, as no parser reads them: .ipynb 1, .swift 1"]
+    lines = _code_watch(fresh_graph("code-notes-watch"), build_parser().parse_args([*argv, "--watch"]))
+    assert run(anext(lines)).startswith("added a.py")
+    run(lines.aclose())
+    assert [line for line in capsys.readouterr().err.splitlines() if line.startswith("note: ")] == notes
+
+
 def test_mcp_index_code_reads_only_inside_the_working_directory(tmp_path, monkeypatch):
     root = tree(tmp_path / "project", {"src/a.py": "def a():\n    pass\n"})
     monkeypatch.chdir(root)
@@ -372,9 +561,8 @@ def test_only_a_language_or_grammar_skip_keeps_its_index_and_a_run_without_gramm
     assert [(w.code, w.message) for w in bare.warnings] == [
         (
             "grammar_missing",
-            "no file was parsed because no grammar is installed for Python; install them with "
-            f"{install_command('code')} in Python, or npm install web-tree-sitter and the grammar packages of your "
-            "languages in TypeScript",
+            "no grammar is installed for Python (1 file), so these files were not parsed; install them with "
+            f"{install_command('code')} in Python, or npm install web-tree-sitter tree-sitter-python in TypeScript",
         )
     ]
     monkeypatch.undo()

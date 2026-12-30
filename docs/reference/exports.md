@@ -24,6 +24,8 @@ exported name appears on no page, or when a mark here is wrong.
 | Name | What it is |
 |------|------------|
 | `CypherStoreOptions`, `FalkorDBStoreOptions`, `FalkorDBSocketOptions`, `HydraDBStoreOptions`, `HydraDBCloudStoreOptions`, `KuzuStoreOptions`, `PgHydraDBStoreOptions`, `SQLiteStoreOptions` (TypeScript) | The options of each store constructor ([store options](../backends.md#store-options)). |
+| `GraphSettings` | The settings `SelfGraph.connect` and `SelfGraph.from_env` (`fromEnv`) build a graph from ([from settings](../backends.md#from-settings)). |
+| `PgHydraDBStore` | The read-only store over Postgres tables that a pg_hydradb graph registers ([Postgres tables](../backends.md#postgres-tables-read-only)). |
 | `NodeRow`, `EdgeRow`, `EdgeWrite`, `Props`, `UpsertNodeOptions`, `MatchNodesOptions`, `MatchEdgesOptions`, `CountEdgesOptions` (TypeScript) | The rows and arguments of the store primitives ([a custom backend](../backends.md#a-custom-backend)). |
 | `CypherResult` | The result of `graph.run_cypher` ([raw Cypher](../retrieval.md#raw-cypher)). |
 | `CypherRow` (TypeScript) | One row of a `CypherResult`. |
@@ -56,6 +58,7 @@ exported name appears on no page, or when a mark here is wrong.
 | `PropertySpec`, `RelationEndpoint`, `TermMapping`, `Definition` | A declared property, a relation's endpoint types, and an ontology mapping and definition ([defining one](../schema.md#defining-one), [terms](../ontology.md#terms)). |
 | `PropertyType` (TypeScript) | The type of a declared property. |
 | `SchemaMode`, `ContradictionMode`, `ParsedSchema` (TypeScript) | The `schema_mode` and `contradiction` values ([modes](../schema.md#modes), [contradictions](../schema.md#contradictions)), and a `Schema` after parsing. |
+| `SchemaViolation` | One entry of `violations` on a strict mode error, as `{code, message, item, property, value}` ([modes](../schema.md#modes)). |
 | `SchemaSuggestion`, `SchemaCounts`, `EntityTypeCount`, `RelationTypeCount` | The result of `suggest_schema` with `counts`, and its counts by type ([suggesting a schema](../schema.md#suggesting-a-schema-from-the-graph)). |
 | `SuggestSchemaOptions`, `SuggestSchemaCountsOptions` (TypeScript) | The options of those calls. |
 | `SchemaImport` | An imported schema and its warnings ([Apache Ossie export and import](../schema.md#apache-ossie-export-and-import)). |
