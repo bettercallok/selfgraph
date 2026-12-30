@@ -335,7 +335,12 @@ class Insert:
             current, stored = await self._version(source_id, version)
             held = current == [version] if replace_source else version in current
             same = version_fields(metadata, event_time) == applied_fields(stored)
-            if held and same and _fresh(stored, fingerprint):
+            if (
+                held
+                and same
+                and _fresh(stored, fingerprint)
+                and not (replace_source and await self._stopped([source_id]))
+            ):
                 return _unchanged(source_id, version, await self._kept(source_id) if replace_source else None)
         document = ParsedDocument(text=text, media_type="text/plain", metadata=dict(metadata or {}))
         facts, found, hidden = _masked(await self._extract(extractor, document), rules)
@@ -409,6 +414,14 @@ class Insert:
         if force:
             return masked, {}
         return masked, await _ops.only_current_versions(await self._c._reader(), self._c.namespace, list(masked))
+
+    async def _stopped(self, source_ids: list[str]) -> set[str]:
+        """Pick, among sources whose current text is given again, those that also hold what a stopped insert left.
+
+        @param source_ids (list[str]): the source ids.
+        @return (set[str]): the ids of the sources to write again, so that what the stopped insert left is replaced.
+        """
+        return await _ops.multiple_versions(await self._c._reader(), self._c.namespace, source_ids)
 
     async def _version(
         self, source_id: str, version: str, only: dict[str, Any] | None = None
@@ -601,10 +614,12 @@ class Insert:
             held = await _held_sources(await self._c._reader(), ns, blank) if blank else set()
             masked_texts: dict[str, str] = {}
             single: dict[str, dict] = {}
+            stopped: set[str] = set()
             for position, (source_id, text) in enumerate(given, 1):
                 if position % _SYNC_PAGE == 1:
                     page = given[position - 1 : position - 1 + _SYNC_PAGE]
                     masked_texts, single = await self._sync_page(page, rules, force)
+                    stopped = set() if force else await self._stopped(list(masked_texts))
                 if not text.strip():
                     if source_id in held:
                         single.clear()
@@ -618,7 +633,7 @@ class Insert:
                 old = moves.get(source_id)
                 current, stored = await self._version(source_id, version, single.get(source_id))
                 same = current == [version]
-                if old is None and same and not force and fresh(source_id, stored):
+                if old is None and same and not force and source_id not in stopped and fresh(source_id, stored):
                     synced.append(SyncedSource(source_id=source_id, status="unchanged", source_version=version))
                     continue
                 if dry_run and old is None:

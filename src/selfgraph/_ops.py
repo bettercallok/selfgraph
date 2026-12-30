@@ -8131,6 +8131,19 @@ async def current_versions(runner: GraphPrimitives, ns: str, source_id: str) -> 
     return _unreplaced(await _versions(runner, ns, source_id))
 
 
+async def multiple_versions(runner: GraphPrimitives, ns: str, source_ids: list[str]) -> set[str]:
+    """List the sources with more than one version no other replaced, linked or left unlinked by a stopped insert.
+
+    @param runner (GraphPrimitives): graph runner.
+    @param ns (str): namespace.
+    @param source_ids (list[str]): the source ids.
+    @return (set[str]): the ids of those sources.
+    """
+    rows = await _nodes_where(runner, ns, L_SOURCE_VERSION, "source_id", source_ids)
+    held = Counter(row["source_id"] for row in rows if row.get("replaced_by") is None)
+    return {source_id for source_id, count in held.items() if count > 1}
+
+
 async def only_current_versions(runner: GraphPrimitives, ns: str, source_ids: list[str]) -> dict[str, dict]:
     """Read the linked version of each of many sources that has exactly one no other version replaced.
 

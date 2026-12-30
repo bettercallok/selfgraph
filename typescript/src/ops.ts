@@ -8690,6 +8690,25 @@ export async function currentVersions(runner: Runner, ns: string, sourceId: stri
 }
 
 /**
+ * List the sources with more than one version no other replaced, linked or left unlinked by a stopped insert.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param sourceIds (string[]): the source ids.
+ * @return (Set<string>): the ids of those sources.
+ */
+export async function multipleVersions(runner: Runner, ns: string, sourceIds: string[]): Promise<Set<string>> {
+  const once = new Set<string>();
+  const several = new Set<string>();
+  for (const row of await nodesWhere(runner, ns, L_SOURCE_VERSION, "source_id", sourceIds)) {
+    if ((row.replaced_by ?? null) !== null) continue;
+    const id = String(row.source_id);
+    (once.has(id) ? several : once).add(id);
+  }
+  return several;
+}
+
+/**
  * Read the linked version of each of many sources that has exactly one no other version replaced.
  *
  * @param runner (Runner): the graph runner.

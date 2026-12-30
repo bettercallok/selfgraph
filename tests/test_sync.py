@@ -1,3 +1,4 @@
+from contextlib import suppress
 from datetime import timedelta
 from itertools import count
 
@@ -1122,3 +1123,53 @@ def test_a_new_file_edited_after_a_cut_off_move_is_extracted(monkeypatch):
     assert [r.id for r in run(g.relations.list()).items] == [knows]
     assert run(g.relations.get(knows)).source_count == 1
     assert not run(g.relations.versions(likes))[0].is_current
+
+
+def _put(g, via, text):
+    if via == "sync":
+        return statuses(run(g.insert.sync({"a.md": text, "b.md": "bob LIKES tea"})))
+    run(g.insert.text(text, source_id="a.md", replace_source=True))
+
+
+@pytest.mark.skipif(not AUTO_COMMIT, reason="only an auto-commit store keeps the writes before a cut")
+@pytest.mark.parametrize("via", ["sync", "text"])
+def test_2238_an_edit_cut_off_at_any_write_and_then_reverted_leaves_nothing(via, monkeypatch):
+    text, edit = "ann WORKS_AT acme", "ann WORKS_AT globex"
+
+    def written():
+        counter = CountingExtractor()
+        g = fresh_graph("sync-reverted", extractor=counter)
+        run(g.insert.sync({"a.md": text, "b.md": "bob LIKES tea"}))
+        return g, counter
+
+    def state(g):
+        hits = run(g.search("ann works", kinds=["passage"])).hits
+        relations = [r for r in run(g.relations.list()).items if run(g.relations.evidence(r.id)).items]
+        return sorted(h.passage.text for h in hits), sorted((r.id, r.source_count) for r in relations)
+
+    g, _ = written()
+    clean = state(g)
+    with cut_store_write(g, monkeypatch) as writes:
+        _put(g, via, edit)
+    assert state(g) != clean and len(writes) > 4
+    for cut in range(len(writes)):
+        g, counter = written()
+        with cut_store_write(g, monkeypatch, cut), suppress(ConnectionError):
+            _put(g, via, edit)
+        left = state(g) != clean
+        planned = statuses(run(g.insert.sync({"a.md": text}, dry_run=True)))
+        assert not left or planned["a.md"] != "unchanged", f"cut at write {cut}: {writes[cut]}"
+        reverted = _put(g, via, text)
+        assert state(g) == clean, f"cut at write {cut}: {writes[cut]}"
+        assert via == "text" or reverted["b.md"] == "unchanged"
+        calls = counter.calls
+        again = _put(g, via, text)
+        assert counter.calls == calls and (via == "text" or set(again.values()) == {"unchanged"})
+
+
+def test_2238_a_text_added_to_a_source_with_other_versions_is_not_extracted_again():
+    counter = CountingExtractor()
+    g = fresh_graph("sync-added", extractor=counter)
+    for text in ("ann KNOWS bob", "ann LIKES tea", "ann KNOWS bob"):
+        run(g.insert.text(text, source_id="a.md"))
+    assert counter.calls == 2

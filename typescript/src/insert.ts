@@ -1221,6 +1221,16 @@ export class Insert {
   }
 
   /**
+   * Pick, among sources whose current text is given again, those that also hold what a stopped insert left.
+   *
+   * @param sourceIds (string[]): the source ids.
+   * @return (Promise<Set<string>>): the ids of the sources to write again, so that what the stopped insert left is replaced.
+   */
+  private stopped(sourceIds: string[]): Promise<Set<string>> {
+    return this.graph.read((store, ns) => ops.multipleVersions(store, ns, sourceIds));
+  }
+
+  /**
    * Read a source's current versions and one stored version of it.
    *
    * @param sourceId (string): the source id.
@@ -1393,7 +1403,7 @@ export class Insert {
       const [current, stored] = await this.storedVersion(sourceId, version);
       const held = replaceSource ? current.length === 1 && current[0] === version : current.includes(version);
       const same = deepEqual(versionFields(options.metadata ?? null, eventTime), appliedFields(stored));
-      if (held && same && fresh(stored, settings))
+      if (held && same && fresh(stored, settings) && !(replaceSource && (await this.stopped([sourceId])).size))
         return unchanged(sourceId, version, replaceSource ? await this.kept(sourceId) : null);
     }
     const document: ParsedDocument = { text, media_type: "text/plain", metadata: { ...(options.metadata ?? {}) } };
@@ -1562,6 +1572,7 @@ export class Insert {
     const held = blank.length ? await this.graph.read((store, ns) => heldSources(store, ns, blank)) : new Set();
     let digests = new Map<string, string>();
     let single = new Map<string, Props>();
+    let stopped = new Set<string>();
     for (const [index, sourceId] of given.entries()) {
       if (index % SYNC_PAGE === 0) {
         digests = new Map();
@@ -1570,7 +1581,10 @@ export class Insert {
           if (pyStrip(page)) digests.set(id, ids.textDigest(rules === null ? page : rules.mask(page)[0], sizes));
         }
         const listed = [...digests.keys()];
-        if (!force) single = await this.graph.read((store, ns) => ops.onlyCurrentVersions(store, ns, listed));
+        if (!force) {
+          single = await this.graph.read((store, ns) => ops.onlyCurrentVersions(store, ns, listed));
+          stopped = await this.stopped(listed);
+        }
       }
       const text = ids.normalizeSourceText(sources[sourceId]!);
       if (!pyStrip(text)) {
@@ -1592,7 +1606,7 @@ export class Insert {
       const [current, stored]: [string[], Props | null] =
         only?.id === version ? [[version], only] : await this.storedVersion(sourceId, version);
       const same = current.length === 1 && current[0] === version;
-      if (old === null && same && !force && unchanged(sourceId, stored)) {
+      if (old === null && same && !force && !stopped.has(sourceId) && unchanged(sourceId, stored)) {
         entry(sourceId, "unchanged", version);
         continue;
       }
