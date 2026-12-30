@@ -12,10 +12,10 @@ import sys
 import threading
 import time
 import weakref
-from collections import Counter, OrderedDict
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from concurrent.futures import Future
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
@@ -291,22 +291,14 @@ class _Writes(list[tuple[str, dict]]):
     nested = 0
     size = 0
 
-    def __init__(self) -> None:
-        super().__init__()
-        self.edges: set[str] = set()
-        self.absent: set[str] = set()
-        self.edge_turn = asyncio.Lock()
-
     def take(self) -> list[tuple[str, dict]]:
-        """Take the queued statements and forget the edge keys noted for them, so what is queued during their commit
-        waits for the next one.
+        """Take the queued statements, so what is queued during their commit waits for the next one.
 
         @return (list[tuple[str, dict]]): the statements and their parameters, in order.
         """
         taken = self[:]
         self.clear()
         self.size = 0
-        self.edges, self.absent = set(), set()
         return taken
 
 
@@ -1056,7 +1048,7 @@ class KuzuStore(AutoCommitStore):
         query: str,
         params: Mapping[str, Any] | None = None,
         *,
-        held: list[tuple[str, dict]] | None = None,
+        writes: list[tuple[str, dict]] | None = None,
         raw: bool = False,
         timeout: float | None = None,
         max_rows: int | None = None,
@@ -1065,7 +1057,7 @@ class KuzuStore(AutoCommitStore):
 
         @param query (str): the statement.
         @param params (Mapping[str, Any] | None): its parameters.
-        @param held (list[tuple[str, dict]] | None): held writes to commit together instead of running the statement.
+        @param writes (list[tuple[str, dict]] | None): held writes to commit together instead of running the statement.
         @param raw (bool): the statement is a caller's raw Cypher.
         @param timeout (float | None): seconds the statement may run, set on the connection for it alone.
         @param max_rows (int | None): most rows it may return, checked before any row is read.
@@ -1073,8 +1065,8 @@ class KuzuStore(AutoCommitStore):
         """
 
         def _exec(conn: kuzu.Connection) -> tuple[list[str], list[dict]]:
-            if held is not None:
-                self._commit(conn, held)
+            if writes is not None:
+                self._commit(conn, writes)
                 return [], []
             if raw:
                 _bump_schema_gen(self._cache_key)
@@ -1208,7 +1200,7 @@ class KuzuStore(AutoCommitStore):
         """
         if writes.held and writes:
             self._statements += len(writes) - 1
-            await self._execute("", held=writes.take())
+            await self._execute("", writes=writes.take())
 
     def _writes(self) -> _Writes | None:
         """The writes the current write group still has to run.
@@ -1241,10 +1233,7 @@ class KuzuStore(AutoCommitStore):
         @return (CypherResult): the rows, or none for a queued statement.
         """
         pending = self._writes()
-        known = query in _WRITES
-        if pending is not None and (known or writes) and not pending.held:
-            pending.absent = set()
-        if pending is not None and (known or (writes and pending.held)):
+        if pending is not None and (query in _WRITES or (writes and pending.held)):
             self._require_open()
             pending.append((query, dict(params or {})))
             pending.size += len(_jv(pending[-1][1]).encode("utf-8"))
@@ -1288,12 +1277,7 @@ class KuzuStore(AutoCommitStore):
         referenced_params(query, params)
         _require_typed_params(params, self.engine)
         await self._flush_writes()
-        pending = self._writes()
-        try:
-            return await self._execute(query, params, raw=True, timeout=timeout, max_rows=max_rows)
-        finally:
-            if pending is not None:
-                pending.absent = set()
+        return await self._execute(query, params, raw=True, timeout=timeout, max_rows=max_rows)
 
     async def initialize(self) -> None:
         """Create the node, relationship, key, and write token tables if they do not exist, index entities stored
@@ -1577,8 +1561,7 @@ class KuzuStore(AutoCommitStore):
         """Create or update many edges, a batch per statement, skipping rows with a missing endpoint.
 
         Rows are batched in order by which of id, revision, and is_current are null, so every batch binds one type
-        per column; rows with an id and a revision merge on them, the rest are created. In a held write group one call
-        runs at a time, since a row is created rather than merged when no edge with its key was stored or held before.
+        per column; rows with an id and a revision merge on them, the rest are created.
 
         @param ns (str): namespace.
         @param from_label (str): source node label.
@@ -1601,44 +1584,20 @@ class KuzuStore(AutoCommitStore):
             }
             for type, from_id, to_id, props in rows
         ]
-        writes = self._writes()
-        held = writes is not None and writes.held
-        async with writes.edge_turn if writes is not None and held else nullcontext():
-            new = await self._unstored_edges([r["k"] for r in edge_rows if r["k"] is not None])
-            keyed = (((r["sid"] is None, r["rev"] is None, r["isc"] is None, r["k"] in new), r) for r in edge_rows)
-            for (no_sid, no_rev, _, fresh), batch in write_batches(keyed):
-                if writes is not None and held:
-                    writes.edges.update(r["k"] for r in batch if r["k"] is not None)
-                write = _CREATE_EDGES if no_sid or no_rev or fresh else _MERGE_EDGES
-                query = _EDGE_ROWS + write + ("" if no_sid else _MERGE_EDGE_KEY)
-                await self._run(query, {"rows": batch, "ns": ns, "fl": from_label, "tl": to_label})
-
-    async def _unstored_edges(self, keys: list[str]) -> set[str]:
-        """Find the edges of a held write that no stored or held edge shares its key with, which need no merge.
-
-        @param keys (list[str]): the edge keys about to be written.
-        @return (set[str]): the keys written once here and nowhere before, or none outside a held write.
-        """
-        writes = self._writes()
-        if writes is None or not writes.held or not keys:
-            return set()
-        counts = Counter(keys)
-        new = {key for key, n in counts.items() if n == 1} - writes.edges
-        return new - await self._stored_edge_keys(list(new))
+        keyed = (((r["sid"] is None, r["rev"] is None, r["isc"] is None), r) for r in edge_rows)
+        for (no_sid, no_rev, _), batch in write_batches(keyed):
+            write = (_CREATE_EDGES if no_sid or no_rev else _MERGE_EDGES) + ("" if no_sid else _MERGE_EDGE_KEY)
+            await self._run(_EDGE_ROWS + write, {"rows": batch, "ns": ns, "fl": from_label, "tl": to_label})
 
     async def _stored_edge_keys(self, keys: list[str]) -> set[str]:
-        """Find which edge keys are stored, asking once per write group about a key no edge has.
+        """Find which edge keys are stored.
 
         @param keys (list[str]): the edge keys.
         @return (set[str]): the stored ones.
         """
-        writes = self._writes()
-        absent = set() if writes is None else writes.absent
-        unknown = [key for key in keys if key not in absent]
         found: set[str] = set()
-        for batch in _batches(unknown, _SEEK_BATCH):
+        for batch in _batches(keys, _SEEK_BATCH):
             found.update(r["pk"] for r in (await self._run(_STORED_EDGE_KEYS, {"pks": batch})).rows)
-        absent.update(key for key in unknown if key not in found)
         return found
 
     async def remove_node_label(self, ns: str, label: str, id: str, drop_label: str) -> None:

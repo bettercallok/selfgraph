@@ -4,7 +4,7 @@ import itertools
 import pytest
 from helpers import KUZU, EmbeddedStore
 
-from selfgraph import StoreError
+from selfgraph import SelfGraph, StoreError
 
 pytestmark = pytest.mark.skipif(not KUZU, reason="holds writes for one Kuzu transaction")
 
@@ -13,9 +13,7 @@ class Stopped(Exception):
     pass
 
 
-def test_held_writes_commit_together_or_not_at_all(tmp_path):
-    node = {"id": "x", "ns": "n"}
-
+def test_held_writes_commit_together_or_not_at_all_and_are_not_held_inside_another_group(tmp_path):
     async def scenario():
         kuzu = EmbeddedStore(str(tmp_path / "graph"))
         await kuzu.initialize()
@@ -23,7 +21,7 @@ def test_held_writes_commit_together_or_not_at_all(tmp_path):
         async def write(*ids: str, fail: bool = False) -> None:
             async with kuzu.transaction() as tx:
                 tx.hold_writes()
-                await tx.upsert_nodes("n", "Chunk", [(i, {**node, "id": i}) for i in ids])
+                await tx.upsert_nodes("n", "Chunk", [_node(i) for i in ids])
                 rows = [("NEXT", ids[0], i, {"id": f"e{i}", "ns": "n", "revision": 1}) for i in ids[1:]]
                 await tx.create_edges("n", "Chunk", "Chunk", rows)
                 await tx.create_edges("n", "Chunk", "Chunk", rows[:1])
@@ -51,20 +49,11 @@ def test_held_writes_commit_together_or_not_at_all(tmp_path):
         await write("a", "b", "c")
         assert await kuzu.nodes_exist("n", "Chunk", ["a", "b", "c"]) == {"a", "b", "c"}
         assert [await kuzu.count_edges("n", i) for i in ("eb", "ec")] == [1, 1]
-        await kuzu.close()
-
-    asyncio.run(scenario())
-
-
-def test_a_write_group_inside_another_holds_nothing(tmp_path):
-    async def scenario():
-        kuzu = EmbeddedStore(str(tmp_path / "graph"))
-        await kuzu.initialize()
         async with kuzu.transaction() as outer:
             async with kuzu.transaction() as tx:
                 tx.hold_writes()
-                await tx.upsert_node("n", "Chunk", "a", {"id": "a", "ns": "n"})
-            assert await outer.node_exists("n", "Chunk", "a")
+                await tx.upsert_nodes("n", "Chunk", [_node("inner")])
+            assert await outer.node_exists("n", "Chunk", "inner")
         await kuzu.close()
 
     asyncio.run(scenario())
@@ -142,25 +131,6 @@ def test_held_deletes_and_writes_of_one_record_run_in_order(tmp_path):
     asyncio.run(scenario())
 
 
-def test_a_held_group_forgets_the_edge_keys_it_committed_and_doubles_no_edge(tmp_path, monkeypatch):
-    monkeypatch.setattr("selfgraph.stores.kuzu._HELD_BYTES", 1)
-
-    async def scenario():
-        kuzu = await _seeded(tmp_path / "graph")
-        async with kuzu.transaction() as tx:
-            tx.hold_writes()
-            for i in range(20):
-                props = {"id": f"e{i % 10}", "ns": "n", "revision": 1, "text": i}
-                await tx.create_edges("n", "Chunk", "Chunk", [("NEXT", "a", "b", props)])
-                writes = kuzu._writes()
-                assert (len(writes.edges), len(writes.absent)) == (0, 0)
-        edges = await kuzu.match_edges("n", from_label="Chunk")
-        assert sorted(edge["props"]["text"] for edge in edges if edge["props"]["id"] != "e") == list(range(10, 20))
-        await kuzu.close()
-
-    asyncio.run(scenario())
-
-
 def test_writers_running_together_in_a_held_group_lose_and_double_nothing(tmp_path, monkeypatch):
     monkeypatch.setattr("selfgraph.stores.kuzu._HELD_BYTES", 2000)
 
@@ -208,5 +178,33 @@ def test_a_held_group_reads_by_a_property_named_like_a_write_and_sees_what_raw_c
             await tx.create_edges("n", "Chunk", "Chunk", [("NEXT", "a", "b", props)])
         assert len(await kuzu.match_edges("n", from_label="Chunk")) == 2
         await kuzu.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_file_stopped_between_two_parts_is_repaired_when_what_it_uses_is_gone(tmp_path, monkeypatch):
+    pytest.importorskip("tree_sitter_python")
+    monkeypatch.setattr("selfgraph.stores.kuzu._HELD_BYTES", 1)
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "a.py").write_text("from b import two\n\ndef one():\n    return two()\n")
+    (tmp_path / "app" / "b.py").write_text("def two():\n    return 2\n")
+
+    write = EmbeddedStore.create_edges
+
+    async def stop(store, ns, label, *args):
+        await write(store, ns, label, *args)
+        if label == "Entity":
+            raise Stopped
+
+    async def scenario():
+        async with SelfGraph(EmbeddedStore(str(tmp_path / "graph"))) as graph:
+            with monkeypatch.context() as patch, pytest.raises(Stopped):
+                patch.setattr(EmbeddedStore, "create_edges", stop)
+                await graph.code.index(tmp_path / "app")
+            (tmp_path / "app" / "b.py").unlink()
+            for statuses in (["added"], ["unchanged"]):
+                assert [file.status for file in (await graph.code.index(tmp_path / "app")).files] == statuses
+            ends = {relation.to_entity for relation in (await graph.relations.list(limit=100)).items}
+            assert "function:a.py:one" in ends and not {"file:b.py", "function:b.py:two"} & ends
 
     asyncio.run(scenario())

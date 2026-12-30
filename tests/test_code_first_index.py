@@ -191,7 +191,7 @@ def test_an_index_stopped_at_any_write_is_finished_by_the_next_run(tmp_path, roo
 
         def step(args: tuple, options: dict) -> None:
             text = next((arg for arg in args if isinstance(arg, str)), "")
-            commits = options.get("held") is not None or getattr(args[0], "__name__", "") == "commit"
+            commits = options.get("writes") is not None or getattr(args[0], "__name__", "") == "commit"
             if commits or any(word in text for word in ("INSERT", "UPDATE ", "MERGE", "CREATE (")):
                 count[0] += 1
                 if count[0] == point:

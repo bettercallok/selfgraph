@@ -1,7 +1,10 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { KuzuStore } from "../src/index.js";
+import { rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { available } from "../src/code/parse.js";
+import { KuzuStore, SelfGraph } from "../src/index.js";
 import { HELD } from "../src/stores/kuzu.js";
-import { tempKuzu } from "./helpers.js";
+import { tempDir, tempKuzu } from "./helpers.js";
 
 describe("held Kuzu writes", () => {
   const limits = { ...HELD };
@@ -118,29 +121,6 @@ describe("held Kuzu writes", () => {
     await store.close();
   });
 
-  it("forget the edge keys the group committed, and double no edge written again", async () => {
-    const store = await seeded();
-    const { pendingWrites } = store as unknown as {
-      pendingWrites: { getStore(): { edges: Set<string>; absent: Set<string> } };
-    };
-    HELD.bytes = 1;
-    await store.transaction(async (tx) => {
-      tx.holdWrites!();
-      for (let i = 0; i < 20; i++) {
-        await tx.createEdges("n", "Chunk", "Chunk", [
-          ["NEXT", "a", "b", { id: `e${i % 10}`, ns: "n", revision: 1, text: i }],
-        ]);
-        const { edges, absent } = pendingWrites.getStore();
-        expect([edges.size, absent.size]).toEqual([0, 0]);
-      }
-    });
-    const texts = (await store.matchEdges("n", { from_label: "Chunk" })).map((edge) => edge.props.text);
-    expect(texts.filter((text) => typeof text === "number").sort()).toEqual(
-      Array.from({ length: 10 }, (_, i) => i + 10),
-    );
-    await store.close();
-  });
-
   it("lose and double nothing when writers of one group run together", async () => {
     const store = await seeded();
     const numbers = Array.from({ length: 60 }, (_, i) => i);
@@ -190,5 +170,28 @@ describe("held Kuzu writes", () => {
     });
     expect(await store.matchEdges("n", { from_label: "Chunk" })).toHaveLength(2);
     await store.close();
+  });
+
+  it.skipIf(!available("python"))("repair a file stopped between two parts when what it uses is gone", async () => {
+    const root = tempDir("sg-held-code-");
+    writeFileSync(join(root, "a.py"), "from b import two\n\ndef one():\n    return two()\n");
+    writeFileSync(join(root, "b.py"), "def two():\n    return 2\n");
+    const store = new KuzuStore(tempKuzu("sg-held-parts-"));
+    await using graph = new SelfGraph(store);
+    HELD.bytes = 1;
+    const write = store.createEdges.bind(store);
+    const stop = vi.spyOn(store, "createEdges").mockImplementation(async (ns, label, ...rest) => {
+      await write(ns, label, ...rest);
+      if (label === "Entity") throw new Error("stopped");
+    });
+    await expect(graph.code.index(root)).rejects.toThrow("stopped");
+    stop.mockRestore();
+    rmSync(join(root, "b.py"));
+    for (const status of ["added", "unchanged"]) {
+      expect((await graph.code.index(root)).files.map((file) => file.status)).toEqual([status]);
+    }
+    const ends = (await graph.relations.list({ limit: 100 })).items.map((relation) => relation.to_entity);
+    expect(ends).toContain("function:a.py:one");
+    expect(ends.filter((id) => id === "file:b.py" || id === "function:b.py:two")).toEqual([]);
   });
 });

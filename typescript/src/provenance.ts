@@ -88,7 +88,7 @@ export async function insertVersion(
  * @param runner (GraphPrimitives): the graph runner.
  * @param ns (string): the namespace.
  * @param args ({ source_id: string; parsed_text: string | null; media_type: string; metadata: JsonObject | null; created_at: Date; event_time?: Date | null; chunking?: Chunking; incomplete?: boolean; sizes?: [number, number] | null; version?: string | null; unfinished?: boolean }): the source id, parsed text, or null for insert.facts, media type, metadata, insert timestamp (content stored before keeps every field of its first insert), the time the content took effect, "markdown" chunking to split on headings and store each chunk's section, whether a chunk failed extraction, which marks the version incomplete until linkVersion, the chunk size and overlap from chunkSizes, or null for the defaults, the version id from insertVersion, or null for the one of the text, and whether to mark the version unfinished until linkVersion, so code.index resumes a stopped write.
- * @return ([string, Evidence[]]): the source version id and the base evidence.
+ * @return ([string, Evidence[], Props]): the source version id, the base evidence, and the version row as written.
  */
 export async function recordSource(
   runner: GraphPrimitives,
@@ -106,7 +106,7 @@ export async function recordSource(
     version?: string | null;
     unfinished?: boolean;
   },
-): Promise<[string, Evidence[]]> {
+): Promise<[string, Evidence[], Props]> {
   const sourceId = args.source_id;
   ids.requireIdSize("source", sourceId);
   const text = args.parsed_text ?? "";
@@ -118,9 +118,10 @@ export async function recordSource(
     ...(args.incomplete && { incomplete: true }),
     ...(args.unfinished && { unfinished: true }),
   };
-  const stored = await runner.getNode(ns, L_SOURCE_VERSION, sv);
+  let stored = await runner.getNode(ns, L_SOURCE_VERSION, sv);
+  const missing = Object.keys(marks).some((mark) => !stored?.[mark]);
   if (stored === null) {
-    await runner.upsertNode(ns, L_SOURCE_VERSION, sv, {
+    stored = {
       id: sv,
       ns,
       source_id: sourceId,
@@ -128,9 +129,11 @@ export async function recordSource(
       created_at: toIso(args.created_at),
       ...versionFields(args.metadata, args.event_time),
       ...marks,
-    });
-  } else if (Object.keys(marks).some((mark) => !stored[mark])) {
-    await runner.upsertNode(ns, L_SOURCE_VERSION, sv, { ...stored, ...marks });
+    };
+    await runner.upsertNode(ns, L_SOURCE_VERSION, sv, stored);
+  } else if (missing) {
+    stored = { ...stored, ...marks };
+    await runner.upsertNode(ns, L_SOURCE_VERSION, sv, stored);
   }
 
   await loadTokenizer();
@@ -151,7 +154,7 @@ export async function recordSource(
   });
   await writeChunks(runner, ns, sv, chunks);
 
-  return [sv, [evidenceOf({ source_id: sourceId, source_version: sv, chunk_id: null })]];
+  return [sv, [evidenceOf({ source_id: sourceId, source_version: sv, chunk_id: null })], stored];
 }
 
 /**
@@ -193,6 +196,7 @@ export function appliedFields(stored: Props | null): { event_time: string | null
  * @param fingerprint (string | null): the extraction settings that produced the facts, stored on the version when set.
  * @param incomplete (boolean): a chunk failed extraction; false clears the incomplete mark a failed chunk left.
  * @param fields (object | null): the insert's versionFields, stored apart from the version's own when they differ from the last applied ones, so the same insert is seen as unchanged next time.
+ * @param recorded (Props | null): the row recordSource wrote, for a held group that cannot read it.
  */
 export async function linkVersion(
   runner: GraphPrimitives,
@@ -202,8 +206,9 @@ export async function linkVersion(
   fingerprint: string | null = null,
   incomplete = false,
   fields: ReturnType<typeof versionFields> | null = null,
+  recorded: Props | null = null,
 ): Promise<void> {
-  const stored = await runner.getNode(ns, L_SOURCE_VERSION, version);
+  const stored = (await runner.getNode(ns, L_SOURCE_VERSION, version)) ?? recorded;
   const changes = {
     ...(fingerprint === null || stored?.extraction_fingerprint === fingerprint
       ? {}

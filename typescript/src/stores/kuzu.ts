@@ -199,12 +199,9 @@ class Writes extends Array<readonly [string, Record<string, unknown>]> {
   held = false;
   nested = 0;
   size = 0;
-  edges = new Set<string>();
-  absent = new Set<string>();
-  edgeTurn: Promise<unknown> = Promise.resolve();
 
   /**
-   * Take the queued statements and forget the edge keys noted for them, so what is queued during their commit waits for the next one.
+   * Take the queued statements, so what is queued during their commit waits for the next one.
    *
    * @return (Array<[string, Row]>): the statements and their parameters, in order.
    */
@@ -212,8 +209,6 @@ class Writes extends Array<readonly [string, Record<string, unknown>]> {
     const taken = Array.from(this);
     this.length = 0;
     this.size = 0;
-    this.edges = new Set();
-    this.absent = new Set();
     return taken;
   }
 }
@@ -1106,12 +1101,7 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
     referencedParams(query, params);
     requireTypedParams(params, this.package.engine);
     await this.flushWrites();
-    try {
-      return await this.executeQuery(query, params, true, limits);
-    } finally {
-      const pending = this.pendingWrites.getStore();
-      if (pending) pending.absent = new Set();
-    }
+    return this.executeQuery(query, params, true, limits);
   }
 
   /**
@@ -1267,9 +1257,7 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
     { writes = false }: { writes?: boolean } = {},
   ): Promise<CypherResult> {
     const pending = this.pendingWrites.getStore();
-    const known = WRITES.has(query);
-    if (pending && (known || writes) && !pending.held) pending.absent = new Set();
-    if (pending && (known || (writes && pending.held))) {
+    if (pending && (WRITES.has(query) || (writes && pending.held))) {
       this.requireOpen();
       pending.push([query, params ?? {}]);
       pending.size += Buffer.byteLength(jv(params ?? {}), "utf8");
@@ -1611,7 +1599,7 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
     rows: readonly EdgeWrite[],
   ): Promise<void> {
     for (const [, , , props] of rows) requireKeys(props);
-    const edges = rows.map(([type, fromId, toId, props]) => {
+    const keyed = rows.map(([type, fromId, toId, props]) => {
       const row = {
         f: pk(ns, fromId),
         t: pk(ns, toId),
@@ -1622,74 +1610,25 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
         rev: props.revision ?? null,
         doc: jv(props),
       };
-      return row;
+      return [[row.sid === null, row.rev === null, row.isc === null], row] as const;
     });
-    await this.inEdgeTurn(async () => {
-      const fresh = await this.unstoredEdges(edges.flatMap((row) => (row.k === null ? [] : [row.k])));
-      const keyed = edges.map(
-        (row) => [[row.sid === null, row.rev === null, row.isc === null, fresh.has(row.k ?? "")], row] as const,
-      );
-      for (const [[noSid, noRev, , isNew], batch] of writeBatches(keyed)) {
-        this.holdEdges(batch.map((row) => row.k));
-        const write = (noSid || noRev || isNew ? CREATE_EDGES : MERGE_EDGES) + (noSid ? "" : MERGE_EDGE_KEY);
-        await this._run(EDGE_ROWS + write, { rows: batch, ns, fl: fromLabel, tl: toLabel });
-      }
-    });
+    for (const [[noSid, noRev], batch] of writeBatches(keyed)) {
+      const write = (noSid || noRev ? CREATE_EDGES : MERGE_EDGES) + (noSid ? "" : MERGE_EDGE_KEY);
+      await this._run(EDGE_ROWS + write, { rows: batch, ns, fl: fromLabel, tl: toLabel });
+    }
   }
 
   /**
-   * Write edges one caller at a time in a held write group, since a row is created rather than merged when no edge with its key was stored or held just before.
-   *
-   * @param write (() => Promise<void>): the edge write.
-   */
-  private async inEdgeTurn(write: () => Promise<void>): Promise<void> {
-    const writes = this.pendingWrites.getStore();
-    if (!writes?.held) return write();
-    const turn = writes.edgeTurn.then(write);
-    writes.edgeTurn = turn.catch(() => undefined);
-    return turn;
-  }
-
-  /**
-   * Note the edge keys a held write is about to write, so a later write of one merges.
-   *
-   * @param keys (readonly unknown[]): the edge keys, null for an edge without an id.
-   */
-  private holdEdges(keys: readonly unknown[]): void {
-    const writes = this.pendingWrites.getStore();
-    if (writes?.held) for (const key of keys) if (typeof key === "string") writes.edges.add(key);
-  }
-
-  /**
-   * Find the edges of a held write that no stored or held edge shares its key with, which need no merge.
-   *
-   * @param keys (readonly string[]): the edge keys about to be written.
-   * @return (Promise<Set<string>>): the keys written once here and nowhere before, or none outside a held write.
-   */
-  private async unstoredEdges(keys: readonly string[]): Promise<Set<string>> {
-    const writes = this.pendingWrites.getStore();
-    const fresh = new Set<string>();
-    if (!writes?.held) return fresh;
-    const twice = new Set<string>();
-    for (const key of keys) (fresh.has(key) || writes.edges.has(key) ? twice : fresh).add(key);
-    for (const key of [...twice, ...(await this.storedEdgeKeys([...fresh]))]) fresh.delete(key);
-    return fresh;
-  }
-
-  /**
-   * Find which edge keys are stored, asking once per write group about a key no edge has.
+   * Find which edge keys are stored.
    *
    * @param keys (readonly string[]): the edge keys.
    * @return (Promise<Set<string>>): the stored ones.
    */
   private async storedEdgeKeys(keys: readonly string[]): Promise<Set<string>> {
-    const absent = this.pendingWrites.getStore()?.absent ?? new Set<string>();
-    const unknown = keys.filter((key) => !absent.has(key));
     const found = new Set<string>();
-    for (const batch of batches(unknown, SEEK_BATCH)) {
+    for (const batch of batches(keys, SEEK_BATCH)) {
       for (const row of (await this._run(STORED_EDGE_KEYS, { pks: batch })).rows) found.add(row.pk as string);
     }
-    for (const key of unknown) if (!found.has(key)) absent.add(key);
     return found;
   }
 
@@ -1905,10 +1844,7 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
       write += " WITH a MERGE (e:E {pk:$k}) SET e.src = a.pk";
       params.k = pk(ns, String(sid));
     }
-    await this.inEdgeTurn(async () => {
-      this.holdEdges([params.k ?? null]);
-      await this._run(`MATCH (a:N {pk:$f}), (b:N {pk:$t}) ${write}`, params, { writes: true });
-    });
+    await this._run(`MATCH (a:N {pk:$f}), (b:N {pk:$t}) ${write}`, params, { writes: true });
     return true;
   }
 
