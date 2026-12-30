@@ -69,25 +69,6 @@ def test_a_write_group_inside_another_holds_nothing(tmp_path):
     asyncio.run(scenario())
 
 
-def test_an_edge_written_again_after_part_of_a_group_was_committed_is_not_doubled(tmp_path, monkeypatch):
-    monkeypatch.setattr("selfgraph.stores.kuzu._HELD_BYTES", 1)
-
-    async def scenario():
-        kuzu = EmbeddedStore(str(tmp_path / "graph"))
-        await kuzu.initialize()
-        async with kuzu.transaction() as tx:
-            tx.hold_writes()
-            await tx.upsert_nodes("n", "Chunk", [(i, {"id": i, "ns": "n"}) for i in ("a", "b")])
-            for text in ("first", "second"):
-                props = {"id": "e", "ns": "n", "revision": 1, "text": text}
-                await tx.create_edges("n", "Chunk", "Chunk", [("NEXT", "a", "b", props)])
-        edges = await kuzu.match_edges("n", from_label="Chunk")
-        assert [edge["props"]["text"] for edge in edges] == ["second"]
-        await kuzu.close()
-
-    asyncio.run(scenario())
-
-
 def _node(id: str) -> tuple[str, dict]:
     return id, {"id": id, "ns": "n"}
 
@@ -144,27 +125,19 @@ def test_held_deletes_and_writes_of_one_record_run_in_order(tmp_path):
         assert await kuzu.nodes_exist("n", "Chunk", ["c", "d"]) == {"c", "d"}
         edges = await kuzu.match_edges("n", from_label="Chunk", equals={"id": "x"})
         assert [edge["props"].get("text") for edge in edges] == ["again"]
-        await kuzu.close()
-
-    asyncio.run(scenario())
-
-
-def test_the_last_held_update_of_an_edge_wins_when_is_current_is_null_between(tmp_path):
-    async def scenario():
-        kuzu = await _seeded(tmp_path / "graph")
         async with kuzu.transaction() as tx:
             tx.hold_writes()
             for current in (True, None, False):
                 props = {"id": "e", "ns": "n", "revision": 1, "is_current": current, "text": f"text {current}"}
                 await tx.create_edges("n", "Chunk", "Chunk", [("NEXT", "a", "b", props)])
-        edges = await kuzu.match_edges("n", from_label="Chunk")
+        edges = await kuzu.match_edges("n", from_label="Chunk", equals={"id": "e"})
         assert [edge["props"]["text"] for edge in edges] == ["text False"]
         await kuzu.close()
 
     asyncio.run(scenario())
 
 
-def test_a_held_group_forgets_the_edge_keys_it_committed(tmp_path, monkeypatch):
+def test_a_held_group_forgets_the_edge_keys_it_committed_and_doubles_no_edge(tmp_path, monkeypatch):
     monkeypatch.setattr("selfgraph.stores.kuzu._HELD_BYTES", 1)
 
     async def scenario():
@@ -172,11 +145,63 @@ def test_a_held_group_forgets_the_edge_keys_it_committed(tmp_path, monkeypatch):
         async with kuzu.transaction() as tx:
             tx.hold_writes()
             for i in range(20):
-                props = {"id": f"e{i}", "ns": "n", "revision": 1}
+                props = {"id": f"e{i % 10}", "ns": "n", "revision": 1, "text": i}
                 await tx.create_edges("n", "Chunk", "Chunk", [("NEXT", "a", "b", props)])
                 writes = kuzu._writes()
                 assert (len(writes.edges), len(writes.absent)) == (0, 0)
-        assert len(await kuzu.match_edges("n", from_label="Chunk")) == 21
+        edges = await kuzu.match_edges("n", from_label="Chunk")
+        assert sorted(edge["props"]["text"] for edge in edges if edge["props"]["id"] != "e") == list(range(10, 20))
+        await kuzu.close()
+
+    asyncio.run(scenario())
+
+
+def test_writers_running_together_in_a_held_group_lose_and_double_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr("selfgraph.stores.kuzu._HELD_BYTES", 2000)
+
+    async def scenario():
+        kuzu = await _seeded(tmp_path / "graph")
+        async with kuzu.transaction() as tx:
+            tx.hold_writes()
+
+            async def write(i: int) -> None:
+                await tx.upsert_nodes("n", "Chunk", [_node(f"x{i}"), _node(f"y{i}")])
+                shared = {"id": f"s{i % 5}", "ns": "n", "revision": 1}
+                rows = [("NEXT", f"x{i}", f"y{i}", {"id": f"e{i}", "ns": "n", "revision": 1})]
+                await tx.create_edges("n", "Chunk", "Chunk", [*rows, ("NEXT", "a", "b", shared)])
+                await tx.create_edge("n", "NEXT", "Chunk", "b", "Chunk", "c", {**shared, "id": f"t{i % 5}"})
+
+            await asyncio.gather(*(write(i) for i in range(60)))
+        ids = [f"{end}{i}" for i in range(60) for end in "xy"]
+        assert await kuzu.nodes_exist("n", "Chunk", ids) == set(ids)
+        edges = [edge["props"]["id"] for edge in await kuzu.match_edges("n", from_label="Chunk", limit=1000)]
+        expected = ["e", *(f"e{i}" for i in range(60)), *(f"{kind}{i}" for i in range(5) for kind in "st")]
+        assert sorted(edges) == sorted(expected)
+        await kuzu.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_held_group_reads_by_a_property_named_like_a_write_and_sees_what_raw_cypher_wrote(tmp_path):
+    async def scenario():
+        kuzu = await _seeded(tmp_path / "graph")
+        async with kuzu.transaction() as tx:
+            tx.hold_writes()
+            for key in ("SET", "DELETE", "CREATE", "MERGE"):
+                nodes = await tx.match_nodes("n", "Chunk", order_by=key)
+                assert sorted(node["id"] for node in nodes) == ["a", "b", "c"]
+                edges = await tx.match_edges("n", from_label="Chunk", order_by=key)
+                assert [edge["props"]["id"] for edge in edges] == ["e"]
+            assert await tx.edge_versions("n", None, None, ["raw"]) == []
+            await tx.run_cypher(
+                "MATCH (a:N {pk: $a}), (b:N {pk: $b}) "
+                "CREATE (a)-[:R {sid: 'raw', ns: 'n', etype: 'NEXT', revision: 1, doc: '{}'}]->(b) "
+                "CREATE (:E {pk: $k, src: $a})",
+                {"a": "n\x00a", "b": "n\x00b", "k": "n\x00raw"},
+            )
+            props = {"id": "raw", "ns": "n", "revision": 1}
+            await tx.create_edges("n", "Chunk", "Chunk", [("NEXT", "a", "b", props)])
+        assert len(await kuzu.match_edges("n", from_label="Chunk")) == 2
         await kuzu.close()
 
     asyncio.run(scenario())

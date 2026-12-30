@@ -1,9 +1,13 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { KuzuStore } from "../src/index.js";
 import { HELD } from "../src/stores/kuzu.js";
 import { tempKuzu } from "./helpers.js";
 
 describe("held Kuzu writes", () => {
+  const limits = { ...HELD };
+  afterEach(() => {
+    Object.assign(HELD, limits);
+  });
   const path = tempKuzu("sg-held-");
   const node = (id: string) => [id, { id, ns: "n" }] as const;
 
@@ -43,28 +47,6 @@ describe("held Kuzu writes", () => {
       });
       expect(await outer.nodeExists("n", "Chunk", "inner")).toBe(true);
     });
-    await store.close();
-  });
-
-  it("do not double an edge written again after part of the group was committed", async () => {
-    const limits = { ...HELD };
-    const store = new KuzuStore(path);
-    await store.initialize();
-    HELD.bytes = 1;
-    try {
-      await store.transaction(async (tx) => {
-        tx.holdWrites?.();
-        await tx.upsertNodes("n", "Part", ["p", "q"].map(node));
-        for (const text of ["first", "second"]) {
-          const props = { id: "part", ns: "n", revision: 1, text };
-          await tx.createEdges("n", "Part", "Part", [["NEXT", "p", "q", props]]);
-        }
-      });
-    } finally {
-      Object.assign(HELD, limits);
-    }
-    const edges = await store.matchEdges("n", { from_label: "Part" });
-    expect(edges.map((edge) => edge.props.text)).toEqual(["second"]);
     await store.close();
   });
 
@@ -115,6 +97,15 @@ describe("held Kuzu writes", () => {
     const edges = await store.matchEdges("n", { from_label: "Chunk", equals: { id: "x" } });
     expect(edges.map((edge) => edge.props.text)).toEqual(["again"]);
     await store.transaction(async (tx) => {
+      tx.holdWrites!();
+      for (const is_current of [true, null, false]) {
+        const update = { id: "e", ns: "n", revision: 1, is_current, text: `text ${is_current}` };
+        await tx.createEdges("n", "Chunk", "Chunk", [["NEXT", "a", "b", update]]);
+      }
+    });
+    const [last] = await store.matchEdges("n", { from_label: "Chunk", equals: { id: "e" } });
+    expect(last!.props.text).toBe("text false");
+    await store.transaction(async (tx) => {
       expect(await tx.edgeVersions?.("n", null, null, ["late"])).toEqual([]);
       await tx.createEdge("n", "NEXT", "Chunk", "a", "Chunk", "b", { ...props, id: "late" });
       expect(await tx.edgeVersions?.("n", null, null, ["late"])).toHaveLength(1);
@@ -122,40 +113,77 @@ describe("held Kuzu writes", () => {
     await store.close();
   });
 
-  it("keep the last update of an edge when is_current is null between", async () => {
-    const store = await seeded();
-    await store.transaction(async (tx) => {
-      tx.holdWrites!();
-      for (const is_current of [true, null, false]) {
-        const props = { id: "e", ns: "n", revision: 1, is_current, text: `text ${is_current}` };
-        await tx.createEdges("n", "Chunk", "Chunk", [["NEXT", "a", "b", props]]);
-      }
-    });
-    const edges = await store.matchEdges("n", { from_label: "Chunk" });
-    expect(edges.map((edge) => edge.props.text)).toEqual(["text false"]);
-    await store.close();
-  });
-
-  it("forget the edge keys the group committed", async () => {
-    const limits = { ...HELD };
+  it("forget the edge keys the group committed, and double no edge written again", async () => {
     const store = await seeded();
     const { pendingWrites } = store as unknown as {
       pendingWrites: { getStore(): { edges: Set<string>; absent: Set<string> } };
     };
     HELD.bytes = 1;
-    try {
-      await store.transaction(async (tx) => {
-        tx.holdWrites!();
-        for (let i = 0; i < 20; i++) {
-          await tx.createEdges("n", "Chunk", "Chunk", [["NEXT", "a", "b", { id: `e${i}`, ns: "n", revision: 1 }]]);
-          const { edges, absent } = pendingWrites.getStore();
-          expect([edges.size, absent.size]).toEqual([0, 0]);
-        }
-      });
-    } finally {
-      Object.assign(HELD, limits);
-    }
-    expect(await store.matchEdges("n", { from_label: "Chunk" })).toHaveLength(21);
+    await store.transaction(async (tx) => {
+      tx.holdWrites!();
+      for (let i = 0; i < 20; i++) {
+        await tx.createEdges("n", "Chunk", "Chunk", [
+          ["NEXT", "a", "b", { id: `e${i % 10}`, ns: "n", revision: 1, text: i }],
+        ]);
+        const { edges, absent } = pendingWrites.getStore();
+        expect([edges.size, absent.size]).toEqual([0, 0]);
+      }
+    });
+    const texts = (await store.matchEdges("n", { from_label: "Chunk" })).map((edge) => edge.props.text);
+    expect(texts.filter((text) => typeof text === "number").sort()).toEqual(
+      Array.from({ length: 10 }, (_, i) => i + 10),
+    );
+    await store.close();
+  });
+
+  it("lose and double nothing when writers of one group run together", async () => {
+    const store = await seeded();
+    const numbers = Array.from({ length: 60 }, (_, i) => i);
+    HELD.bytes = 2000;
+    await store.transaction(async (tx) => {
+      tx.holdWrites!();
+      const write = async (i: number) => {
+        await tx.upsertNodes("n", "Chunk", [node(`x${i}`), node(`y${i}`)]);
+        const shared = { id: `s${i % 5}`, ns: "n", revision: 1 };
+        await tx.createEdges("n", "Chunk", "Chunk", [
+          ["NEXT", `x${i}`, `y${i}`, { id: `e${i}`, ns: "n", revision: 1 }],
+          ["NEXT", "a", "b", shared],
+        ]);
+        await tx.createEdge("n", "NEXT", "Chunk", "b", "Chunk", "c", { ...shared, id: `t${i % 5}` });
+      };
+      await Promise.all(numbers.map(write));
+    });
+    const ids = numbers.flatMap((i) => [`x${i}`, `y${i}`]);
+    expect(await store.nodesExist("n", "Chunk", ids)).toEqual(new Set(ids));
+    const edges = await store.matchEdges("n", { from_label: "Chunk", limit: 1000 });
+    const shared = [0, 1, 2, 3, 4].flatMap((i) => [`s${i}`, `t${i}`]);
+    expect(edges.map((edge) => edge.props.id).sort()).toEqual(["e", ...numbers.map((i) => `e${i}`), ...shared].sort());
+    await store.close();
+  });
+
+  it("read by a property named like a write, and see what raw Cypher wrote", async () => {
+    const store = await seeded();
+    await store.upsertNodes("n", "Entity", [["t:a", { id: "t:a", ns: "n", type: "T", name: "a", SET: "one" }]]);
+    await store.transaction(async (tx) => {
+      tx.holdWrites!();
+      for (const field of ["SET", "DELETE", "CREATE", "MERGE"]) {
+        const plan = { relation: false, where: [], limit: 5 };
+        const [, , rows] = await store.readPlan("n", {
+          ...plan,
+          select: [["a", field]],
+          order_by: [["a", field, false]],
+        });
+        expect(rows).toHaveLength(1);
+      }
+      expect(await tx.edgeVersions?.("n", null, null, ["raw"])).toEqual([]);
+      await tx.runCypher(
+        "MATCH (a:N {pk: $a}), (b:N {pk: $b}) CREATE (a)-[:R {sid: 'raw', ns: 'n', etype: 'NEXT', revision: 1, doc: '{}'}]->(b) " +
+          "CREATE (:E {pk: $k, src: $a})",
+        { a: "n\x00a", b: "n\x00b", k: "n\x00raw" },
+      );
+      await tx.createEdges("n", "Chunk", "Chunk", [["NEXT", "a", "b", { id: "raw", ns: "n", revision: 1 }]]);
+    });
+    expect(await store.matchEdges("n", { from_label: "Chunk" })).toHaveLength(2);
     await store.close();
   });
 });
