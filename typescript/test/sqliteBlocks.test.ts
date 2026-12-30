@@ -1,13 +1,15 @@
+import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { SelfGraph, SQLiteStore } from "../src/index.js";
 import { tempDir } from "./helpers.js";
 
 const dir = tempDir("sg-sqlite-blocks-");
+const freshFile = () => join(mkdtempSync(join(dir, "try-")), "graph.sqlite");
 const sqlite = process.getBuiltinModule?.("node:sqlite");
 
 it.skipIf(!sqlite)("writes and keys many entities in blocks", async () => {
-  const store = new SQLiteStore(join(dir, "graph.sqlite"));
+  const store = new SQLiteStore(freshFile());
   await using g = new SelfGraph(store, { namespace: "sq" });
   await g.initialize();
   const internal = store as unknown as { execute(sql: string, params?: unknown[]): unknown };
@@ -24,7 +26,7 @@ it.skipIf(!sqlite)("writes and keys many entities in blocks", async () => {
 });
 
 it.skipIf(!sqlite).each([4096, 16384])("copies the log at the same size with %i byte pages", async (pageSize) => {
-  const path = join(dir, `pages-${pageSize}.sqlite`);
+  const path = freshFile();
   const older = new sqlite!.DatabaseSync(path);
   older.exec(`PRAGMA page_size = ${pageSize}; PRAGMA journal_mode = WAL; CREATE TABLE older(x)`);
   older.close();
