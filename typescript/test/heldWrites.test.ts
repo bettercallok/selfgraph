@@ -81,7 +81,7 @@ describe("held Kuzu writes", () => {
     const store = await seeded();
     const change = (fail: boolean) =>
       store.transaction(async (tx) => {
-        tx.holdWrites?.();
+        tx.holdWrites!();
         await tx.updateCurrentEdge("n", "e", { text: "changed" });
         await tx.createEdge("n", "NEXT", "Chunk", "b", "Chunk", "a", { id: "new", ns: "n", revision: 1 });
         await tx.deleteNodes("n", "Chunk", ["c"]);
@@ -101,11 +101,11 @@ describe("held Kuzu writes", () => {
     await store.close();
   });
 
-  it("run deletes and writes of one record in order", async () => {
+  it("run deletes and writes of one record in order, and an ordinary group finds an edge it just created", async () => {
     const store = await seeded();
     const props = { id: "x", ns: "n", revision: 1 };
     await store.transaction(async (tx) => {
-      tx.holdWrites?.();
+      tx.holdWrites!();
       await tx.deleteNodes("n", "Chunk", ["c"]);
       await tx.upsertNodes("n", "Chunk", ["c", "d"].map(node));
       await tx.createEdge("n", "NEXT", "Chunk", "a", "Chunk", "b", props);
@@ -114,13 +114,18 @@ describe("held Kuzu writes", () => {
     expect(await store.nodesExist("n", "Chunk", ["c", "d"])).toEqual(new Set(["c", "d"]));
     const edges = await store.matchEdges("n", { from_label: "Chunk", equals: { id: "x" } });
     expect(edges.map((edge) => edge.props.text)).toEqual(["again"]);
+    await store.transaction(async (tx) => {
+      expect(await tx.edgeVersions?.("n", null, null, ["late"])).toEqual([]);
+      await tx.createEdge("n", "NEXT", "Chunk", "a", "Chunk", "b", { ...props, id: "late" });
+      expect(await tx.edgeVersions?.("n", null, null, ["late"])).toHaveLength(1);
+    });
     await store.close();
   });
 
   it("keep the last update of an edge when is_current is null between", async () => {
     const store = await seeded();
     await store.transaction(async (tx) => {
-      tx.holdWrites?.();
+      tx.holdWrites!();
       for (const is_current of [true, null, false]) {
         const props = { id: "e", ns: "n", revision: 1, is_current, text: `text ${is_current}` };
         await tx.createEdges("n", "Chunk", "Chunk", [["NEXT", "a", "b", props]]);
@@ -140,7 +145,7 @@ describe("held Kuzu writes", () => {
     HELD.bytes = 1;
     try {
       await store.transaction(async (tx) => {
-        tx.holdWrites?.();
+        tx.holdWrites!();
         for (let i = 0; i < 20; i++) {
           await tx.createEdges("n", "Chunk", "Chunk", [["NEXT", "a", "b", { id: `e${i}`, ns: "n", revision: 1 }]]);
           const { edges, absent } = pendingWrites.getStore();
@@ -151,16 +156,6 @@ describe("held Kuzu writes", () => {
       Object.assign(HELD, limits);
     }
     expect(await store.matchEdges("n", { from_label: "Chunk" })).toHaveLength(21);
-    await store.close();
-  });
-
-  it("let an ordinary group find an edge it created after looking for it", async () => {
-    const store = await seeded();
-    await store.transaction(async (tx) => {
-      expect(await tx.edgeVersions?.("n", null, null, ["late"])).toEqual([]);
-      await tx.createEdge("n", "NEXT", "Chunk", "a", "Chunk", "b", { id: "late", ns: "n", revision: 1 });
-      expect(await tx.edgeVersions?.("n", null, null, ["late"])).toHaveLength(1);
-    });
     await store.close();
   });
 });
