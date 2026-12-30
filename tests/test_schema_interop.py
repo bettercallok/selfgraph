@@ -391,10 +391,16 @@ def test_constraint_property_names_must_be_a_list():
 OSSIE = json.loads((Path(__file__).parent / "fixtures" / "ossie.json").read_text())
 
 
-@pytest.mark.parametrize("name", ["round_trip", "built_in_names"])
+@pytest.mark.parametrize("name", ["round_trip", "built_in_names", "json_names"])
 def test_ossie_import_is_the_inverse_of_the_export(name):
     schema = Schema.model_validate(OSSIE[name])
     assert Schema.from_ossie(schema.to_ossie()) == (schema, [])
+
+
+def test_ossie_import_reads_a_foreign_json_value_type_by_what_it_extends():
+    schema, warnings = Schema.from_ossie(OSSIE["foreign_json"])
+    assert schema.entities[0].properties[0].type == "integer"
+    assert warnings == ["value type Json: read as integer"]
 
 
 def test_ossie_import_drops_a_joined_max_count_stricter_than_the_document():

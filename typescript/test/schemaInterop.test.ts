@@ -344,9 +344,15 @@ describe("Neo4j graph schema interop", () => {
 const OSSIE = JSON.parse(readFileSync(new URL("../../tests/fixtures/ossie.json", import.meta.url), "utf8"));
 
 describe("Ossie import", () => {
-  it.each(["round_trip", "built_in_names"])("is the inverse of the export for %s", (name) => {
+  it.each(["round_trip", "built_in_names", "json_names"])("is the inverse of the export for %s", (name) => {
     const schema = Schema.parse(OSSIE[name]);
     expect(fromOssie(toOssie(schema))).toEqual({ schema, warnings: [] });
+  });
+
+  it("reads a foreign Json value type by what it extends", () => {
+    const { schema, warnings } = fromOssie(OSSIE.foreign_json);
+    expect(schema.entities[0]!.properties[0]!.type).toBe("integer");
+    expect(warnings).toEqual(["value type Json: read as integer"]);
   });
 
   it("drops a joined max_count stricter than the document", () => {
