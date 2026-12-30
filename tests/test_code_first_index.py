@@ -62,6 +62,14 @@ def store(path: Path):
     return SQLiteStore(str(path)) if SQLITE else EmbeddedStore(str(path))
 
 
+@pytest.fixture(autouse=True)
+def uncached(monkeypatch):
+    async def skip(*_args):
+        return None
+
+    monkeypatch.setattr("selfgraph.code._index.save_cache", skip)
+
+
 @pytest.fixture
 def root(tmp_path):
     folder = tmp_path / "app"
