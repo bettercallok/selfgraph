@@ -692,7 +692,7 @@ async function finishSourceReplacement(
  * @param source (Provenance): the source and provenance fields.
  * @param facts (ParsedExtraction): the resolved facts.
  * @param resolution (Resolution | null): the resolution the insert planned.
- * @param check ({ judged: boolean; caps: ReadonlyMap<string, unknown> }): the contradiction check, which reads what the insert writes.
+ * @param check ({ judged: boolean; caps: ReadonlyMap<string, unknown>; given: ParsedExtraction }): the contradiction check, which reads what the insert writes, and the facts as given.
  * @return (Promise<[Set<string>, boolean, Set<string>, boolean]>): the ids the source's current versions support, true for a source first stated by this insert, what ops.returnedTargets lists, and whether to mark the version, which a store that holds a new source's writes to commit them whole does not need.
  */
 async function sourceState(
@@ -701,7 +701,7 @@ async function sourceState(
   source: Provenance,
   facts: ParsedExtraction,
   resolution: Resolution | null,
-  check: { judged: boolean; caps: ReadonlyMap<string, unknown> },
+  check: { judged: boolean; caps: ReadonlyMap<string, unknown>; given: ParsedExtraction },
 ): Promise<[Set<string>, boolean, Set<string>, boolean]> {
   const replaced = source.replace_source ? source.source_id : null;
   const prior = replaced === null ? new Set<string>() : await ops.sourceTargets(tx, ns, replaced);
@@ -713,7 +713,32 @@ async function sourceState(
       return [prior, true, new Set(), tracked && !tx.holdWrites];
   }
   const returned = await ops.returnedTargets(tx, ns, replaced, source.stopped ? new Set() : prior, facts);
+  const id = source.source_id;
+  if (!source.replace_source && id !== null) {
+    const version = await insertVersion(tx, ns, id, source.parsed_text, source.sizes ?? null, check.given, false);
+    for (const resaved of await ops.resavedTargets(tx, ns, id, version, facts)) returned.add(resaved);
+  }
   return [prior, false, returned, tracked];
+}
+
+/**
+ * Revive the version of a text that was saved again without replace_source after it was replaced.
+ *
+ * @param runner (GraphPrimitives): the graph runner.
+ * @param ns (string): the namespace.
+ * @param source (object): the source of the insert.
+ * @param version (string | null): the recorded version, or null without a source.
+ * @param createdAt (Date): the timestamp of the insert.
+ */
+async function reviveResaved(
+  runner: GraphPrimitives,
+  ns: string,
+  source: { source_id: string | null; replace_source?: boolean; default_event_time?: Date | null },
+  version: string | null,
+  createdAt: Date,
+): Promise<void> {
+  if (source.replace_source || source.source_id === null || version === null) return;
+  await ops.reviveVersion(runner, ns, source.source_id, version, source.default_event_time ?? createdAt, createdAt);
 }
 
 export class Insert {
@@ -879,7 +904,7 @@ export class Insert {
         await ops.requireMaxCount(tx, ns, caps, resolved.relations, start, createdAt);
       await ops.requireRelationIdentities(tx, ns, resolved.relations);
       await ops.requirePreferenceIdentities(tx, ns, resolved.preferences);
-      const check = { judged, caps };
+      const check = { judged, caps, given: facts };
       const [prior, fresh, returned, tracked] = await sourceState(tx, ns, source, resolved, resolution, check);
       let judgment: ((at: Date) => Promise<InsertWarning[]>) | null = null;
       if (judged && llm !== null) {
@@ -1070,6 +1095,7 @@ export class Insert {
         if (source.replace_source) diff = restatedDiff;
         found.splice(0, found.length, ...(await ops.recheckValueChanges(tx, ns, preferences, found)), ...notes);
       }
+      await reviveResaved(tx, ns, source, sourceVersion, createdAt);
       const left = conflicts === "off" ? "off" : "warn";
       const bridges = resolution?.bridges ?? [];
       const bridged = await mergeBridges(tx, ns, bridges, activeSchema, source.source_id, left, caps);
