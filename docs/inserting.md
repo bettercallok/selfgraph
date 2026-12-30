@@ -785,8 +785,8 @@ history:
   or add a pattern if you need it masked.
 - To keep masking fast on long text without spaces, these checks read a limited
   distance. An unquoted value is judged by about its first 2,048 characters, so
-  one whose first digit comes later stays as written, and so does a JSON Web
-  Token whose first part is longer than that.
+  one whose first digit comes later stays as written. So does a JSON Web Token
+  whose first part is longer than about 8,192 characters.
 
 The same pass masks relation evidence quotes in `insert.facts`, in the facts
 given to `insert.text`, and in `relations.create` and `relations.update`, which

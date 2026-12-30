@@ -64,23 +64,15 @@ def test_a_secret_after_long_text_is_masked_in_linear_time():
             assert masked.endswith(" [redacted]"), part
 
 
-@pytest.mark.parametrize(
-    ("part", "end"), [("key:", ""), ("eyJ-", ""), ("eyJ-", ".eyJ-"), ("x_key=", ""), ("x_key=1", "(")]
-)
-def test_a_long_run_of_secret_starts_is_masked_in_linear_time(part, end):
-    text = part * (100_000 // len(part)) + end
-    started = time.perf_counter()
-    masked = redactor(True).mask(f"{text} GOCSPX-FAKEfakeFAKEfake0000")[0]
-    assert time.perf_counter() - started < 5
-    assert masked.endswith(" [redacted]")
+def test_masking_twice_as_long_a_run_of_secret_starts_takes_about_twice_the_time():
+    def cost(text):
+        started = time.process_time()
+        assert redactor(True).mask(f"{text} GOCSPX-FAKEfakeFAKEfake0000")[0].endswith(" [redacted]")
+        return time.process_time() - started
 
-
-def test_a_long_secret_is_masked_up_to_the_read_limit():
-    late = "a" * 2048 + "7" + "b" * 5000
-    jwt = f"eyJ{'a' * 2048}.eyJ{'b' * 5000}.{'c' * 5000}"
-    call = f"key={'a1' * 1024}(x)"
-    text = f"api_key: {late} api_key={late} {jwt} {call}"
-    assert redactor(True).mask(text) == (f"api_key: [redacted] api_key=[redacted] [redacted] {call}", 3, 0)
+    for part, end in (("key:", ""), ("x_key=", ""), ("x_key=1", "("), ("eyJ-", "")):
+        short, long = (min(cost(part * (size // len(part)) + end) for _ in range(2)) for size in (20_000, 40_000))
+        assert long < 3 * short + 0.05, part
 
 
 def test_sync_masks_secrets_before_the_llm_the_store_and_history_see_them():

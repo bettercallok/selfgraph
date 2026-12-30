@@ -34,7 +34,7 @@ export const PATTERNS: ReadonlyArray<readonly [string, string, string]> = [
   ["", String.raw`\bhf_[A-Za-z0-9]{30,}`, "[redacted]"],
   ["", String.raw`\bnpm_[A-Za-z0-9]{36,}`, "[redacted]"],
   ["", String.raw`\bpypi-[A-Za-z0-9_-]{50,}`, "[redacted]"],
-  ["", String.raw`\beyJ[A-Za-z0-9_-]{10,2048}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`, "[redacted]"],
+  ["", String.raw`\beyJ[A-Za-z0-9_-]{10,8192}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`, "[redacted]"],
   ["", String.raw`\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}`, "[redacted]"],
   ["", String.raw`\bya29\.[A-Za-z0-9_-]{20,}`, "[redacted]"],
   ["", String.raw`\bdo[opr]_v1_[a-f0-9]{64}`, "[redacted]"],
