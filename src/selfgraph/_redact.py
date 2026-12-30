@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from collections import deque
 from collections.abc import Iterator, Sequence
+from functools import cache
 from itertools import groupby, zip_longest
 from typing import TypeVar
 
@@ -121,7 +122,16 @@ def _branches() -> list[tuple[str, str, str]]:
 
 _BRANCHES = _branches()
 _STARTS = "|".join((r"\beyJ", _EQUALS[0], _COLON[0]))
-_SHARED = re.compile("|".join(f"({before})({secret})" for before, secret, _ in _BRANCHES) + f"|(?={_STARTS})", _FLAGS)
+
+
+@cache
+def _shared() -> re.Pattern[str]:
+    """Compile the joined patterns and the starts of the run rules into one scan, on first use to keep imports fast.
+
+    @return (re.Pattern[str]): the scan, whose match is empty where a run rule may start.
+    """
+    joined = "|".join(f"({before})({secret})" for before, secret, _ in _BRANCHES)
+    return re.compile(f"{joined}|(?={_STARTS})", _FLAGS)
 
 
 def _next(pattern: re.Pattern[str], text: str, pos: int) -> re.Match[str] | None:
@@ -151,7 +161,7 @@ def _next_shared(text: str, failed: list[int], pos: int) -> tuple[int, re.Match[
     @param pos (int): the position to search from.
     @return (tuple[int, re.Match[str]] | None): 0 for a joined pattern or the place of a run rule from 1, and the match.
     """
-    while (found := _SHARED.search(text, pos)) is not None:
+    while (found := _shared().search(text, pos)) is not None:
         if found.group(0):
             return 0, found
         for index, (start, run, rule) in enumerate(_RUNS):
