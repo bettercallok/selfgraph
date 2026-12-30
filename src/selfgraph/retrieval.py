@@ -72,7 +72,16 @@ from .models import (
     TermCoverage,
 )
 from .schema import canonical_entity_type, contradiction_caps, entity_type_spellings, relation_type_forms
-from .terms import definition_index, expand_tokens, grounded_terms, relation_phrases, schema_forms, spells, stem
+from .terms import (
+    definition_index,
+    expand_tokens,
+    grounded_terms,
+    relation_phrases,
+    schema_forms,
+    spells,
+    stem,
+    stem_parts,
+)
 
 _log = logging.getLogger(__name__)
 _Found = TypeVar("_Found")
@@ -328,6 +337,7 @@ class PassageRow(NamedTuple):
 
 class PassageRows(dict[int, PassageRow]):
     corpus: _Corpus | None = None
+    others: bool = False
 
 
 class _Corpus(NamedTuple):
@@ -3194,7 +3204,8 @@ def _cut_passage(chunk: Mapping[str, Any], weights: Mapping[str, float]) -> tupl
     """Cut a passage to the run of whole sentences that holds the most query weight in _CUT_TOKENS, the first such run.
 
     A line break ends a sentence, unless a line of 40 characters or more goes on with a lowercase letter, a bracket, or
-    inline code.
+    inline code. Only a run that starts at a sentence with a query word can weigh the most, or one just before it that
+    weighs the same, so the tokens of other sentences are not counted.
 
     @param chunk (Mapping[str, Any]): the stored chunk.
     @param weights (Mapping[str, float]): each query stem's weight, from _choose_passages.
@@ -3209,23 +3220,37 @@ def _cut_passage(chunk: Mapping[str, Any], weights: Mapping[str, float]) -> tupl
     ends = [*(m.end() for m in _SENTENCE_BREAK.finditer(body, title)), len(body)]
     spans = [(a, b) for a, b in zip([title, *ends], ends, strict=False) if body[a:b].strip()]
     lone, texts = _lone_terms(weights), [body[a:b] for a, b in spans]
-    words = [_stems(_tokens(_code_words(text))) for text in texts]
-    stems = [w & weights.keys() for w in words]
-    if lone:
-        stems = [held | _lone_counts(lone, w, t, t).keys() for held, w, t in zip(stems, words, texts, strict=True)]
-    sizes = [context_tokens(text) for text in texts]
-    best, chosen = -1.0, (0, 1)
-    for i in range(len(spans)):
+    parts = [part for t in weights for part in stem_parts(t)]
+    stems: list[set[str]] = []
+    for text in texts:
+        low, held = text.lower(), set()
+        if not text.isascii() or any(part in low for part in parts):
+            words = _stems(_tokens(_code_words(text)))
+            held = (words & weights.keys()) | _lone_counts(lone, words, text, text).keys()
+        stems.append(held)
+    sizes: dict[int, int] = {}
+
+    def reach(i: int) -> tuple[float, int]:
+        """Weigh the run that starts at a sentence. @return (tuple[float, int]): its query weight and its end."""
         j, used, held = i, 0, set()
-        while j < len(spans) and (j == i or used + sizes[j] <= _CUT_TOKENS):
+        while j < len(spans):
+            if j not in sizes:
+                sizes[j] = context_tokens(texts[j])
+            if j > i and used + sizes[j] > _CUT_TOKENS:
+                break
             used += sizes[j]
             held |= stems[j]
             j += 1
-        score = round(_sum(weights[t] for t in sorted(held)), _SCORE_DIGITS)
-        if score > best:
-            best, chosen = score, (i, j)
-    run = body[spans[chosen[0]][0] : spans[chosen[1] - 1][1]]
-    start = chunk["text"].index(body) + spans[chosen[0]][0] + len(run) - len(run.lstrip())
+        return round(_sum(weights[t] for t in sorted(held)), _SCORE_DIGITS), j
+
+    starts = [i for i, held in enumerate(stems) if held] or [0]
+    runs = {i: reach(i) for i in starts}
+    first = max(starts, key=lambda i: runs[i][0])
+    best, last = runs[first]
+    while first and not stems[first - 1] and (before := reach(first - 1))[0] == best:
+        first, last = first - 1, before[1]
+    run = body[spans[first][0] : spans[last - 1][1]]
+    start = chunk["text"].index(body) + spans[first][0] + len(run) - len(run.lstrip())
     return _quoted(section, run.strip()), start, start + len(run.strip())
 
 
@@ -4039,19 +4064,26 @@ def first_number(numbered: bool | float) -> int:
     return first
 
 
-async def _id_seeds(graph: SelfGraph, ns: str, entity_ids: list[str]) -> list[tuple[Entity, float]]:
+async def _id_seeds(
+    graph: SelfGraph, ns: str, entity_ids: list[str], asked: AsOf | None, valid: list[Preference] | None
+) -> list[tuple[Entity, float]]:
     """Read the entities a retrieve starts from by id, each a seed at full score.
 
     @param graph (SelfGraph): the open graph.
     @param ns (str): the namespace to read.
     @param entity_ids (list[str]): the canonical entity ids, in the order to keep them.
-    @return (list[tuple[Entity, float]]): each entity with score 1.0; raises NotFoundError for the first missing id.
+    @param asked (AsOf | None): the requested time, or None for a default read.
+    @param valid (list[Preference] | None): the preference versions valid at asked.
+    @return (list[tuple[Entity, float]]): visible entities at score 1.0; raises NotFoundError for the first missing id.
     """
     known: dict[str, Entity] = {}
     await _load(graph, ns, known, entity_ids)
     for eid in entity_ids:
         if eid not in known:
             raise await _ops.missing_entity(graph.store, ns, eid)
+    if asked is not None:
+        visible = await _visible_at(graph, ns, known.values(), asked, valid or [])
+        entity_ids = [eid for eid in entity_ids if eid in visible]
     return [(known[eid], 1.0) for eid in entity_ids]
 
 
@@ -4272,7 +4304,7 @@ async def retrieve(
     typed = _type_keep(graph, types)
     sourced = None if source_ids is None else await _sourced(graph, ns, source_ids, as_of)
     if query is None:
-        seeds_scored = await _id_seeds(graph, ns, entity_ids or [])
+        seeds_scored = await _id_seeds(graph, ns, entity_ids or [], asked, valid)
         topic = " ".join(n for e, _ in seeds_scored for n in (e.name, *e.aliases))
         query_tokens = _tokens(topic)
         seed_tier = "entity_ids"
@@ -4444,10 +4476,12 @@ async def retrieve(
     )
     reason = None
     if not records:
-        if not seeds_scored:
-            reason = await _empty_reason(graph.store, ns, await _unseeded(graph, ns, query or "", seeds, asked))
-        else:
+        if seeds_scored:
             reason = "no_visible_context"
+        elif query is None:
+            reason = "stored_later"
+        else:
+            reason = await _empty_reason(graph.store, ns, await _unseeded(graph, ns, query, seeds, asked))
     similar = _ops.similar_namespaces(ns, await _ops.list_namespaces(graph.store)) if reason == "empty_graph" else []
     nodes = [e for e in entities if not e.placeholder]
     return RetrievalResult(
