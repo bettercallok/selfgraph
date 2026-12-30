@@ -144,7 +144,7 @@ export const NO_DELETES: Readonly<DeleteResult> = Object.freeze({
 });
 
 const RESERVED_LABELS = new Set(LABELS.map(lower));
-const SCHEDULE_MONTH = /^m[0-9]{6}$/;
+export const SCHEDULE_MONTH = /^m[0-9]{6}$/;
 const SCHEDULE_BUCKET = 32;
 const TYPE_CHAR = new RegExp(`[${ALNUM_CLASS} _.-]`, "u");
 export const ENTITY_UPDATE_FIELDS = keysOf<UpdateEntityFields>({
@@ -8901,6 +8901,8 @@ export async function withdrawValues(
  * @param known (Date): the timestamp of the write.
  * @param caps (ReadonlyMap<string, RelationCap> | null | undefined): the schema's max_count limits, or null without a schema.
  * @param values (boolean): take back the property values and aliases only the source stated (see withdrawValues).
+ * @param erased (ReadonlySet<string>): the ids of the preferences about to be deleted for good, which no longer count
+ *   as having held until they were retired.
  * @return ([string[], InsertWarning[]] | null): the retired relation ids and one warning per decision, or null when no version of the source is current.
  */
 export async function removeSource(
@@ -8911,6 +8913,7 @@ export async function removeSource(
   known: Date,
   caps: ReadonlyMap<string, RelationCap> | null = null,
   values = true,
+  erased: ReadonlySet<string> = new Set(),
 ): Promise<[string[], InsertWarning[]] | null> {
   await lockKeys(runner, ns, [ids.sourceNodeId(sourceId)]);
   const current = unreplaced(await versionNodes(runner, ns, sourceId));
@@ -8925,6 +8928,9 @@ export async function removeSource(
     stale,
     at,
     known,
+    false,
+    false,
+    erased,
   );
   await resettleRetired(runner, ns, retired, caps, known, (ids) => statedElsewhere(runner, ns, sourceId, ids));
   if (values) {
@@ -9244,7 +9250,8 @@ export async function eraseSource(
   }
   for (const batch of batches(told)) await runner.upsertNodes(ns, L_EVIDENCE, batch);
   const known = now();
-  const retired = await removeSource(runner, ns, sourceId, known, known, null, false);
+  const erased = new Set(kinds.get("preference")!);
+  const retired = await removeSource(runner, ns, sourceId, known, known, null, false, erased);
   const versionsOf = await relationVersions(runner, ns, kinds.get("relation")!);
   const newest = [...versionsOf.values()].map((edges) => newestEdge(edges)!);
   for (const eid of [...new Set(newest.map((e) => e.from_id))].sort(comparePy)) {
@@ -9720,7 +9727,7 @@ export async function reinstateStances(
  * Bring back the opposite stances some retired or deleted preferences had superseded that are still stated.
  *
  * One comes back as a new current revision that starts when the preference that superseded it was retired, or at its
- * own start when that preference was deleted.
+ * own start when that preference was deleted or is erased.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -9728,6 +9735,8 @@ export async function reinstateStances(
  * @param support ((ids: string[]) => Promise<[Map<string, Props[]>, (r: Props) => boolean]>): given ids, reads their evidence rows and whether a row still counts.
  * @param at (Date | null): when the preferences were retired, or null when they were deleted.
  * @param known (Date): the timestamp of the write.
+ * @param erased (ReadonlySet<string>): the ids of the preferences about to be deleted for good, which no longer count
+ *   as having held until they were retired.
  * @return (string[]): the ids of the preferences that came back.
  */
 async function restoreStances(
@@ -9737,13 +9746,15 @@ async function restoreStances(
   support: (ids: string[]) => Promise<[Map<string, Props[]>, (r: Props) => boolean]>,
   at: Date | null,
   known: Date,
+  erased: ReadonlySet<string> = new Set(),
 ): Promise<string[]> {
   const stale = await staleStances(runner, ns, retired);
   if (!stale.length) return [];
   const ids = stale.map((edge) => idOf(edge.props));
   const [rows, active] = await support(ids);
   const hand = await writtenByHand(runner, ns, ids, rows);
-  const ends = new Map(at === null ? [] : retired.map((e) => [idOf(e.props), fromIso(e.props.invalidated_at) ?? at]));
+  const held = retired.filter((e) => !erased.has(idOf(e.props)));
+  const ends = new Map(at === null ? [] : held.map((e) => [idOf(e.props), fromIso(e.props.invalidated_at) ?? at]));
   const restored: EdgeWrite[] = [];
   for (const edge of stale) {
     const pid = idOf(edge.props);
@@ -9947,6 +9958,8 @@ function sourceBackfillMarks(
  * @param known (Date): the timestamp of the write.
  * @param restated (boolean): evidence from this source no longer supports a candidate, whatever its version.
  * @param wasCurrent (boolean): the kept version was linked and current before recording it again.
+ * @param erased (ReadonlySet<string>): the ids of the preferences about to be deleted for good, which no longer count
+ *   as having held until they were retired.
  * @return ([string[], InsertWarning[], NodeRow[]]): the retired relation ids, one warning per decision, and the version marks still to write last.
  */
 async function supersedeSource(
@@ -9960,6 +9973,7 @@ async function supersedeSource(
   known: Date,
   restated = false,
   wasCurrent = false,
+  erased: ReadonlySet<string> = new Set(),
 ): Promise<[string[], InsertWarning[], NodeRow[]]> {
   const rows = await versionNodes(runner, ns, sourceId);
   const histories = new Map(
@@ -10065,6 +10079,7 @@ async function supersedeSource(
     (ids) => sourceSupport(runner, ns, sourceId, head, ids, restated),
     at,
     known,
+    erased,
   );
   const marks = historicalMarks ?? [];
   for (const row of historicalMarks === null ? rows : []) {

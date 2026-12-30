@@ -19,6 +19,8 @@ from selfgraph.stores import SQLiteStore
 pytest.importorskip("tree_sitter_python")
 pytestmark = pytest.mark.skipif(not (KUZU or SQLITE), reason="opens database files")
 
+HOLDS = hasattr(EmbeddedStore, "hold_writes")
+commits_whole = pytest.mark.skipif(not (SQLITE or HOLDS), reason="the store commits every statement on its own")
 STAMP = re.compile(r"20\d\d-\d\d-\d\dT[0-9:.]+(?:\+00:00|Z)")
 LABELS = sorted(
     value for name, value in vars(_serde).items() if name.startswith("L_") and value not in (L_WRITE_GENERATION, None)
@@ -156,7 +158,7 @@ def test_a_first_index_stores_what_the_general_write_path_stores_and_keeps_facts
 
             patch.setattr(_ops, "first_statement", never)
             assert await clean_index(tmp_path / "general", root) == clean
-        if KUZU:
+        if KUZU and HOLDS:
             with monkeypatch.context() as patch:
                 patch.setattr("selfgraph.stores.kuzu._HELD_BYTES", 2000)
                 patch.setattr("selfgraph.stores.kuzu._HELD_ROWS", 3)
@@ -178,6 +180,7 @@ def test_a_first_index_stores_what_the_general_write_path_stores_and_keeps_facts
     asyncio.run(scenario())
 
 
+@commits_whole
 def test_an_index_stopped_at_any_write_is_finished_by_the_next_run(tmp_path, root, monkeypatch):
     name = "_sqlite" if SQLITE else "_execute"
 
@@ -229,6 +232,7 @@ def test_an_index_stopped_at_any_write_is_finished_by_the_next_run(tmp_path, roo
         asyncio.run(scenario(held=False))
 
 
+@commits_whole
 @pytest.mark.skipif(sys.platform == "win32", reason="kills the process with a signal")
 @pytest.mark.parametrize("point", [5, 20, 35] if SQLITE else [4, 6, 11])
 def test_a_killed_index_leaves_each_file_complete_or_absent(tmp_path, root, point):
@@ -243,6 +247,7 @@ def test_a_killed_index_leaves_each_file_complete_or_absent(tmp_path, root, poin
     assert set(before.values()) <= {"complete", "absent"}
 
 
+@commits_whole
 def test_a_failing_file_leaves_the_files_before_it_and_nothing_of_its_own(tmp_path, root, monkeypatch):
     async def scenario():
         clean = await clean_index(tmp_path / "clean", root)
@@ -268,7 +273,7 @@ def test_a_failing_file_leaves_the_files_before_it_and_nothing_of_its_own(tmp_pa
     asyncio.run(scenario())
 
 
-@pytest.mark.skipif(not KUZU, reason="cancels a held Kuzu transaction")
+@pytest.mark.skipif(not (KUZU and HOLDS), reason="cancels a held Kuzu transaction")
 def test_a_cancelled_index_leaves_each_file_complete_or_absent(tmp_path, root):
     async def scenario():
         clean = await clean_index(tmp_path / "clean", root)

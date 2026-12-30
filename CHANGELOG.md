@@ -62,12 +62,13 @@ under Unreleased here.
 
 - A relation, preference, or decision also written without a source stays when a source that states it is edited, retired, or erased, whichever of the two came first; `sources.erase` also keeps the entities and the values that write gave (#1843).
 - `check_citations` reads a number with a superscript, subscript, or fraction as one number: `10²` is held by `10²`, and not by `102` or by a `10` and a `2` apart, and `1½` not by `11/2` (#1864).
-- `code.index` finishes a file whose earlier run was stopped part way, instead of reporting it `unchanged` or skipping it as `source_taken`. On Kuzu a new file is committed in one transaction, so a stopped run leaves it complete or absent (#2136).
+- `code.index` finishes a file whose earlier run was stopped part way, instead of reporting it `unchanged` or skipping it as `source_taken`. (#2136).
 - `retrieve` quotes different passages: the best three for the query, then the next best mixed with passages that share a rare name with one of the best. After the best three, each source is quoted once before any is quoted again. `max_passages` is 20 by default instead of 6, within the same share of `budget_tokens` (#2053).
 - In `retrieve`, passages also take the part of `budget_tokens` that facts do not need. A `RELATED_TO` relation with no properties no longer counts as one and comes after them, with `rerank` too (#2090).
 - With `rerank="embeddings"`, `retrieve` uses the embedder to choose the passages and not only to reorder the chosen ones, and keeps the three that match the words best first. It embeds up to about 100 passages for each query (#2165).
 - `search` and `retrieve` rank a passage that is about the subject of a query above one that only names it: a repeated word counts more, and scores of passages change (#2167).
 - `retrieve` quotes later passages as extracts, so more sources fit: after the first 30% of `budget_tokens`, a long passage is cut to its best run of whole sentences. The `text`, `start_offset`, and `end_offset` of its record cover only the extract. `max_passages` is 40 by default, and a `reranker=` gets as many. Filler words of a question count less when passages are scored (#2183).
+- A preference that comes back after `sources.erase` deletes the opposite stance that superseded it starts from its own start again, not from the time of the erase, so `as_of` reads have no gap (#1978).
 
 ## 0.4.0
 

@@ -6,7 +6,8 @@ import { available } from "../src/code/parse.js";
 import { KuzuStore, SelfGraph, SQLiteStore } from "../src/index.js";
 import * as labels from "../src/labels.js";
 import * as ops from "../src/ops.js";
-import { HELD } from "../src/stores/kuzu.js";
+import type { GraphPrimitives } from "../src/protocols.js";
+import * as kuzu from "../src/stores/kuzu.js";
 import { tempDir, tempKuzu } from "./helpers.js";
 
 const FILES = {
@@ -19,6 +20,8 @@ const LABELS = Object.entries(labels)
   .map(([, value]) => String(value));
 const NS = "default";
 const SQLITE = Boolean(process.getBuiltinModule?.("node:sqlite"));
+const HELD = (kuzu as { HELD?: { bytes: number; rows: number } }).HELD;
+const HOLDS = Boolean((KuzuStore.prototype as GraphPrimitives).holdWrites);
 type Store = KuzuStore | SQLiteStore;
 
 /**
@@ -97,7 +100,7 @@ describe.skipIf(!available("python"))("first code index", () => {
       } finally {
         general.mockRestore();
       }
-      if (kind !== "kuzu") return;
+      if (kind !== "kuzu" || !HELD) return;
       const limits = { ...HELD };
       Object.assign(HELD, { bytes: 2000, rows: 3 });
       try {
@@ -107,7 +110,8 @@ describe.skipIf(!available("python"))("first code index", () => {
       }
     });
 
-    runs(`keeps the files before a failing one, and nothing of its own, on ${kind}`, async () => {
+    const whole = it.skipIf(kind === "sqlite" ? !SQLITE : !HOLDS);
+    whole(`keeps the files before a failing one, and nothing of its own, on ${kind}`, async () => {
       {
         const store = open(path("2"));
         await using graph = new SelfGraph(store);
