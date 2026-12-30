@@ -223,9 +223,14 @@ async def link_version(
     }
     if stored and changes:
         await runner.upsert_node(ns, L_SOURCE_VERSION, version, {**stored, **changes})
-    props = {"ns": ns, "id": child_edge_id(R_HAS_VERSION, version), "revision": 1}
-    await runner.create_edges(
-        ns, L_SOURCE, L_SOURCE_VERSION, [(R_HAS_VERSION, _ids.source_node_id(source_id), version, props)]
+    await runner.create_edge(
+        ns,
+        R_HAS_VERSION,
+        L_SOURCE,
+        _ids.source_node_id(source_id),
+        L_SOURCE_VERSION,
+        version,
+        {"ns": ns, "id": child_edge_id(R_HAS_VERSION, version), "revision": 1},
     )
 
 

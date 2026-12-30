@@ -212,10 +212,11 @@ export async function linkVersion(
   if (stored !== null && Object.keys(changes).length) {
     await runner.upsertNode(ns, L_SOURCE_VERSION, version, { ...stored, ...changes });
   }
-  const props = { ns, id: childEdgeId(R_HAS_VERSION, version), revision: 1 };
-  await runner.createEdges(ns, L_SOURCE, L_SOURCE_VERSION, [
-    [R_HAS_VERSION, ids.sourceNodeId(sourceId), version, props],
-  ]);
+  await runner.createEdge(ns, R_HAS_VERSION, L_SOURCE, ids.sourceNodeId(sourceId), L_SOURCE_VERSION, version, {
+    ns,
+    id: childEdgeId(R_HAS_VERSION, version),
+    revision: 1,
+  });
 }
 
 type Replacement = { at: string; by: string; known_at: string; until: string | null; valid_until?: string };

@@ -1431,7 +1431,6 @@ async def _plan_evidence(
     values: Sequence[Mapping[str, Any]] | None = None,
     stored_props: Mapping[str, Any] | Callable[[], Awaitable[Mapping[str, Any]]] | None = None,
     moving: bool = False,
-    first: bool = False,
 ) -> tuple[list[tuple[str, dict]], dict[str, int]]:
     """Find which evidence records are not stored yet and how many distinct sources each target then holds.
 
@@ -1465,7 +1464,6 @@ async def _plan_evidence(
         reads them, called only when a target has no evidence.
     @param moving (bool): the records already back another target, as in a merge, so one from a replaced source version
         does not count.
-    @param first (bool): the records' source has no stored evidence, so none of them is looked up.
     @return (tuple[list[tuple[str, dict]], dict[str, int]]): the records to write, and the source count of each target
         that gains a source or the record of a hand write, since a retired relation it states again keeps an old one.
     """
@@ -1477,9 +1475,9 @@ async def _plan_evidence(
         )
         pending.setdefault(evid, (target, ev, {}))[2].update(dict.fromkeys([DIRECT] if via is None else via[i]))
         if values is not None:
-            gave[evid] = _add_values(gave[evid], values[i]) if evid in gave else dict(values[i])
+            gave[evid] = _add_values(gave.get(evid, {}), values[i])
     known = [evid for evid, (target, *_) in pending.items() if target not in new_targets]
-    stored = {} if first else await _nodes_by_id(runner, ns, L_EVIDENCE, known)
+    stored = await _nodes_by_id(runner, ns, L_EVIDENCE, known)
     unstored = [evid for evid in known if evid not in stored or is_hand(stored[evid])]
     sources_of: dict[str, set[str]] = {}
     unread: dict[str, int] = {}
@@ -1880,7 +1878,6 @@ async def validate_facts(
     facts: Extraction,
     rewrite: Callable[[Extraction], Awaitable[Extraction]] | None = None,
     placeholders: list[str] | None = None,
-    owned: bool = False,
 ) -> Extraction:
     """Check every reference in facts before any write so a bad reference fails atomically.
 
@@ -1895,7 +1892,6 @@ async def validate_facts(
         resolve.
     @param placeholders (list[str] | None): receives each entity reference that is neither in the facts nor in the
         graph, in the order first seen, instead of failing on it; None to fail.
-    @param owned (bool): the caller built the facts with canonical ids for this call alone, so they need no copy.
     @return (Extraction): the facts with canonical entity ids; raises ValidationError naming every unresolved
         reference with its row.
     """
@@ -1907,8 +1903,7 @@ async def validate_facts(
     ):
         if not isinstance(collection, list | tuple):
             raise ValidationError(f"facts {name} must be a list, got {type_name(collection)}")
-    if not owned:
-        facts = _canonical_refs(facts)
+    facts = _canonical_refs(facts)
     entity_ids: list[str] = []
     for i, ent in enumerate(facts.entities):
         await take_turn()
@@ -2456,7 +2451,6 @@ async def upsert_entities(
     moving: bool = False,
     marks: Mapping[str, Mapping[str, Any]] | None = None,
     sourced: bool | None = None,
-    first: bool = False,
     exported_at: datetime | None = None,
 ) -> list[Entity]:
     """Insert-semantics upsert of many entities: keep stored names, record new surface forms as aliases, merge the rest.
@@ -2477,10 +2471,8 @@ async def upsert_entities(
     @param marks (Mapping[str, Mapping[str, Any]] | None): alias marks to add to each entity (see alias_marks), by id.
     @param sourced (bool | None): True marks the aliases an entity did not have yet as added by a source, False is a
         write by hand, which takes the marks off the aliases it gives, and None leaves them.
-    @param first (bool): the evidence is from a source with none stored, so it is not looked for, and the caller reads
-        no returned entity, so none is decoded.
     @param exported_at (datetime | None): when the facts were exported, or None for ordinary property updates.
-    @return (list[Entity]): each input's stored entity, in input order, or none when first.
+    @return (list[Entity]): each input's stored entity, in input order.
     """
     merge = _overlay_props if exported_at is not None else _merge_props
     keyed = []
@@ -2520,7 +2512,6 @@ async def upsert_entities(
             for i in range(len(evidence))
         ],
         moving=moving,
-        first=first,
     )
 
     current: dict[str, Entity] = dict(stored)
@@ -2580,9 +2571,8 @@ async def upsert_entities(
                 relevance_at=prev.relevance_at,
             ) | property_history(raw.get(eid), merged_properties, created_at)
         writes[eid] = props
-        if not first or len(eids) < len(keyed):
-            current[eid] = decode_entity(props)
-            out.append(current[eid])
+        current[eid] = decode_entity(props)
+        out.append(current[eid])
 
     for eid, props in writes.items():
         if eid in stored and stored[eid].placeholder:
@@ -2619,7 +2609,7 @@ async def upsert_entities(
         new = fresh is not None and stored.keys().isdisjoint(eid for eid, _ in rows)
         await (fresh if new else runner.upsert_nodes)(ns, L_ENTITY, rows, extra_label=etype)
     await _write_evidence(runner, ns, records, created_at)
-    return [] if first else out
+    return out
 
 
 def placeholder_warning(entity: Entity) -> InsertWarning:
@@ -5447,7 +5437,6 @@ async def upsert_relations(
     values: list[list[Mapping[str, Any]]] | None = None,
     replaces: Mapping[str, str | None] | None = None,
     moving: bool = False,
-    first: bool = False,
 ) -> list[Relation]:
     """Insert-semantics upsert of many relations: merge properties, versioning on change, recording evidence.
 
@@ -5487,9 +5476,7 @@ async def upsert_relations(
         id it moves to, or None when nothing replaces it. One counts toward max_count only when it joins a relation
         that was already current, so the endpoint keeps the place it held.
     @param moving (bool): the evidence moves from other relations (see _plan_evidence).
-    @param first (bool): the evidence is from a source with none stored, so it is not looked for, and the caller reads
-        no returned relation, so none is decoded.
-    @return (list[Relation]): each input's stored version, in input order, or none when first.
+    @return (list[Relation]): each input's stored version, in input order.
     """
     inputs = []
     gave: dict[str, list[Mapping[str, Any]]] = {}
@@ -5527,7 +5514,6 @@ async def upsert_relations(
         stored_props={rid: edge["props"] for rid, edge in stored.items()},
         values=[v for rid, *_ in keyed for v in gave[rid]],
         moving=moving,
-        first=first,
     )
     tracker, existing = await _contradiction_check(
         runner, ns, contradiction, caps, [(rtype, rel.from_entity, rel.to_entity) for _, rtype, rel, _ in keyed], drop
@@ -5663,8 +5649,6 @@ async def upsert_relations(
             rid: await _newest_edge(runner, ns, rid, _is_relation_type) for rid in _dedup_list(r for r, _, _ in out)
         }
         return [_relation_of(stored[rid]) for rid, *_ in inputs]
-    if first:
-        return []
     final = {**writes, **retires}
     result = {}
     for rid, revision, unwritten in out:
@@ -7683,14 +7667,6 @@ async def source_targets(runner: GraphPrimitives, ns: str, source_id: str, only:
     return {row["target_id"] for row in rows if row.get("source_version") == only} - others
 
 
-def relation_ids(relations: Iterable[RelationInput]) -> set[str]:
-    """The ids some relations are stored under. @param relations (Iterable[RelationInput]): the relations, resolved.
-
-    @return (set[str]): the ids.
-    """
-    return {r.id or _ids.relation_id(r.from_entity, r.type, r.to_entity) for r in relations}
-
-
 async def returned_targets(
     runner: GraphPrimitives, ns: str, source_id: str | None, prior: Collection[str], facts: Extraction
 ) -> set[str]:
@@ -7705,35 +7681,10 @@ async def returned_targets(
     """
     if not source_id:
         return set()
-    stated = relation_ids(facts.relations)
+    stated = {r.id or _ids.relation_id(r.from_entity, r.type, r.to_entity) for r in facts.relations}
     stated |= {p.id or _ids.preference_id(p.subject_entity, p.stance, p.key, p.value_entity) for p in facts.preferences}
     rows = await _nodes_where(runner, ns, L_EVIDENCE, "target_id", sorted(stated.difference(prior)))
     return {row["target_id"] for row in rows if row["source_id"] == source_id}
-
-
-async def first_statement(
-    runner: GraphPrimitives, ns: str, source_id: str | None, facts: Extraction, warnings: Sequence[InsertWarning]
-) -> bool:
-    """Report whether a source with no stored evidence was never recorded, and states only entities and relations.
-
-    Such a source has no version to replace and no fact that comes back, and nothing its insert reads after its first
-    write depends on that write, so a store that can hold the writes commits them together.
-
-    @param runner (GraphPrimitives): graph runner.
-    @param ns (str): namespace.
-    @param source_id (str | None): the source, or None for none.
-    @param facts (Extraction): the facts the source states.
-    @param warnings (Sequence[InsertWarning]): what extraction reported; an incomplete source is not first stated.
-    @return (bool): True for a source this insert writes for the first time.
-    """
-    if source_id is None or warnings or facts.preferences or facts.decisions:
-        return False
-    if await runner.node_exists(ns, L_SOURCE, _ids.source_node_id(source_id)):
-        return False
-    hold = getattr(runner, "hold_writes", None)
-    if hold is not None:
-        hold()
-    return True
 
 
 async def _version_nodes(runner: GraphPrimitives, ns: str, source_id: str) -> list[dict]:
@@ -8270,6 +8221,7 @@ async def remove_source(
     known: datetime,
     caps: Mapping[str, RelationCap] | None = None,
     values: bool = True,
+    erased: Collection[str] = (),
 ) -> tuple[list[str], list[InsertWarning]] | None:
     """Retire a source that is gone, as replace_source retires what a new version no longer states: every current
     version, linked or not, is marked replaced by the newest of them, which each retired relation stores as
@@ -8284,6 +8236,8 @@ async def remove_source(
     @param known (datetime): the timestamp of the write.
     @param caps (Mapping[str, RelationCap] | None): the schema's max_count limits, or None without a schema.
     @param values (bool): take back the property values and aliases only the source stated (see withdraw_values).
+    @param erased (Collection[str]): the ids of the preferences about to be deleted for good, which no longer count as
+        having held until they were retired.
     @return (tuple[list[str], list[InsertWarning]] | None): the retired relation ids and one warning per decision, or
         None when no version of the source is current.
     """
@@ -8292,7 +8246,9 @@ async def remove_source(
     if not current:
         return None
     stale = await source_targets(runner, ns, source_id)
-    retired, warnings, marks = await _supersede_source(runner, ns, source_id, None, current[-1], stale, at, known)
+    retired, warnings, marks = await _supersede_source(
+        runner, ns, source_id, None, current[-1], stale, at, known, erased=erased
+    )
     await _resettle_retired(runner, ns, retired, caps, known, partial(_stated_elsewhere, runner, ns, source_id))
     if values:
         await drop_withdrawn_aliases(runner, ns, stale, known, marks)
@@ -8550,7 +8506,7 @@ async def erase_source(
     for batch in _batches([(row["id"], row) for row in told]):
         await runner.upsert_nodes(ns, L_EVIDENCE, batch)
     known = now()
-    retired = await remove_source(runner, ns, source_id, known, known, values=False)
+    retired = await remove_source(runner, ns, source_id, known, known, values=False, erased=kinds["preference"])
     versions_of = await _relation_versions(runner, ns, kinds["relation"])
     newest = [max(edges, key=_revision) for edges in versions_of.values()]
     for eid in sorted({e["from_id"] for e in newest}):
@@ -8934,11 +8890,12 @@ async def _restore_stances(
     support: Callable[[list[str]], Awaitable[tuple[dict[str, list[dict]], Callable[[dict], bool]]]],
     at: datetime | None,
     known: datetime,
+    erased: Collection[str] = (),
 ) -> list[str]:
     """Bring back the opposite stances some retired or deleted preferences had superseded that are still stated.
 
     One comes back as a new current revision that starts when the preference that superseded it was retired, or at its
-    own start when that preference was deleted.
+    own start when that preference was deleted or is erased.
 
     @param runner (GraphPrimitives): graph runner.
     @param ns (str): namespace.
@@ -8946,6 +8903,8 @@ async def _restore_stances(
     @param support (Callable): given ids, reads their evidence rows and whether a row still counts.
     @param at (datetime | None): when the preferences were retired, or None when they were deleted.
     @param known (datetime): the timestamp of the write.
+    @param erased (Collection[str]): the ids of the preferences about to be deleted for good, which no longer count as
+        having held until they were retired.
     @return (list[str]): the ids of the preferences that came back.
     """
     stale = await _stale_stances(runner, ns, retired)
@@ -8954,7 +8913,8 @@ async def _restore_stances(
     ids = [edge["props"]["id"] for edge in stale]
     rows, active = await support(ids)
     hand = await _written_by_hand(runner, ns, ids, rows)
-    ends = {e["props"]["id"]: from_iso(e["props"].get("invalidated_at")) or at for e in retired} if at else {}
+    held = [e["props"] for e in retired if e["props"]["id"] not in erased]
+    ends = {p["id"]: from_iso(p.get("invalidated_at")) or at for p in held} if at else {}
     restored = [
         (
             edge["type"],
@@ -9133,6 +9093,7 @@ async def _supersede_source(
     known: datetime,
     restated: bool = False,
     was_current: bool = False,
+    erased: Collection[str] = (),
 ) -> tuple[list[str], list[InsertWarning], list[tuple[str, dict]]]:
     """Retire the candidates no current evidence supports, mark every version of the source but one replaced, and
     recount the sources of each candidate, counting the kept version's evidence even when restated, and, when the kept
@@ -9152,6 +9113,8 @@ async def _supersede_source(
     @param known (datetime): the timestamp of the write.
     @param restated (bool): evidence from this source no longer supports a candidate, whatever its version.
     @param was_current (bool): the kept version was linked and current before recording it again.
+    @param erased (Collection[str]): the ids of the preferences about to be deleted for good, which no longer count as
+        having held until they were retired.
     @return (tuple[list[str], list[InsertWarning], list[tuple[str, dict]]]): the retired relation ids, one warning per
         decision, and the version marks still to write last.
     """
@@ -9248,7 +9211,7 @@ async def _supersede_source(
     if keep is not None and historical_marks is not None:
         await _end_backfill(runner, ns, source_id, keep, head, rows, histories, at, known)
     await _restore_stances(
-        runner, ns, stances, partial(_source_support, runner, ns, source_id, head, restated=restated), at, known
+        runner, ns, stances, partial(_source_support, runner, ns, source_id, head, restated=restated), at, known, erased
     )
     marks = historical_marks or []
     for row in rows if historical_marks is None else []:
