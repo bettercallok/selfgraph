@@ -3,8 +3,9 @@ from __future__ import annotations
 import re
 from collections import deque
 from collections.abc import Iterator, Sequence
+from functools import cache
 from itertools import groupby, zip_longest
-from typing import TypeVar
+from typing import NamedTuple, TypeVar
 
 from .errors import ErrorCode, ValidationError
 from .ids import type_name
@@ -89,6 +90,58 @@ PATTERNS: tuple[tuple[str, str, str], ...] = (
     (_NAME + r":[ \t]*", _QUOTED + rf"|(?={_NEAR}[0-9]){_VALUE}{{8,}}", "[redacted]"),
 )
 _FLAGS = re.ASCII | re.IGNORECASE
+_MAX_SCANS = 12
+_KEYED = r"""(?:key|secret|token|password|passwd|pwd)["']?[ \t]*"""
+_HINTS: tuple[tuple[str, ...] | re.Pattern[str], ...] = (
+    ("<private>",),
+    ("-----begin",),
+    ("://",),
+    ("bearer",),
+    ("authorization:",),
+    ("sk-",),
+    ("k_live_", "k_test_"),
+    ("gho_", "ghp_", "ghr_", "ghs_", "ghu_"),
+    ("github_pat_",),
+    ("glpat-", "glrt-", "gldt-", "glptt-"),
+    ("xox",),
+    ("akia", "asia"),
+    ("aiza",),
+    ("whsec_",),
+    (":aa",),
+    ("xapp-",),
+    ("hf_",),
+    ("npm_",),
+    ("pypi-",),
+    (".eyj",),
+    ("sg.",),
+    ("ya29.",),
+    ("_v1_",),
+    ("shpat_", "shpca_", "shppa_", "shpss_"),
+    ("dapi",),
+    ("gsk_",),
+    ("lin_api_", "lin_oauth_"),
+    ("gocspx-",),
+    ("hvb.", "hvr.", "hvs."),
+    ("atatt3",),
+    ("ntn_",),
+    ("secret_",),
+    ("sbp_",),
+    ("pmak-",),
+    ("r8_",),
+    re.compile(r"sk[a-f0-9]{32}"),
+    ("sk.eyj",),
+    re.compile(r"\.[a-z0-9_-]{6}\."),
+    ("age-secret-key-1",),
+    ("dp.",),
+    ("key-",),
+    ("hooks.slack.com/services/",),
+    (".com/api/webhooks/",),
+    ("authorization",),
+    ('auth"', "auth'"),
+    ("sig=",),
+    re.compile(_KEYED + "="),
+    re.compile(_KEYED + ":"),
+)
 _TAG = re.compile("</?private>", _FLAGS)
 _TICKS = re.compile(r"(?<!\\)(?:\\\\)*(\\?)(`+)|(?:\r\n|\n|\r)(?=([ \t]*[\r\n])?)")
 _FENCE = re.compile(r"[ \t>]*(?:(?:[-*+]|[0-9]+[.)])[ \t]+)*(`{3,}|~{3,})([^\r\n]*)")
@@ -108,7 +161,39 @@ def _branches() -> list[tuple[str, str, str]]:
     return out
 
 
-_BRANCHES = _branches()
+class _Scan(NamedTuple):
+    pattern: re.Pattern[str]
+    rows: tuple[tuple[str, str, str], ...] = ()
+    hint: tuple[str, ...] | re.Pattern[str] = ()
+
+    def may_match(self, lowered: str) -> bool:
+        """Tell cheaply whether a text can hold a match, so a pattern without its fixed part is never scanned.
+
+        @param lowered (str): the text in lowercase.
+        @return (bool): False only when the pattern cannot match.
+        """
+        if isinstance(self.hint, tuple):
+            return any(part in lowered for part in self.hint)
+        return self.hint.search(lowered) is not None
+
+
+def _scan(rows: Sequence[tuple[str, str, str]], hint: tuple[str, ...] | re.Pattern[str] = ()) -> _Scan:
+    """Compile patterns into one scan, with a group for the kept text and one for the secret of each.
+
+    @param rows (Sequence[tuple[str, str, str]]): the patterns, as in PATTERNS.
+    @param hint (tuple[str, ...] | re.Pattern[str]): what the lowercase text holds whenever a pattern matches.
+    @return (_Scan): the scan.
+    """
+    return _Scan(re.compile("|".join(f"({before})({secret})" for before, secret, _ in rows), _FLAGS), tuple(rows), hint)
+
+
+@cache
+def _shared() -> tuple[tuple[_Scan, ...], _Scan]:
+    """Compile the shared patterns once for every redactor.
+
+    @return (tuple[tuple[_Scan, ...], _Scan]): a scan per pattern in the order of PATTERNS, and one scan for all.
+    """
+    return tuple(_scan([row], hint) for row, hint in zip(PATTERNS, _HINTS, strict=True)), _scan(_branches())
 
 
 def _next(pattern: re.Pattern[str], text: str, pos: int) -> re.Match[str] | None:
@@ -223,31 +308,37 @@ def _without_mentions(text: str) -> str:
 
 class Redactor:
     def __init__(self, extra: Sequence[str] = ()) -> None:
-        """Compile the shared patterns into one scan and each extra pattern on its own, so its groups stay local.
+        """Take the shared patterns and compile each extra pattern on its own, so its groups stay local.
 
         @param extra (Sequence[str]): extra regular expressions whose matches are masked as secrets.
         """
-        shared = re.compile("|".join(f"({before})({secret})" for before, secret, _ in _BRANCHES), _FLAGS)
-        self._patterns = [shared, *(re.compile(f"(?:{p})", _FLAGS) for p in extra)]
+        self._extra = [_Scan(re.compile(f"(?:{p})", _FLAGS)) for p in extra]
 
-    def _matches(self, text: str) -> Iterator[tuple[int, re.Match[str]]]:
+    def _matches(self, text: str) -> Iterator[tuple[_Scan, re.Match[str]]]:
         """Find every private block and secret in a text, taking the leftmost match and the earliest pattern on a tie.
 
         @param text (str): the text.
-        @return (Iterator[tuple[int, re.Match[str]]]): the place of the pattern and the match, in text order.
+        @return (Iterator[tuple[_Scan, re.Match[str]]]): the scan that found the match and the match, in text order.
         """
-        texts = [_without_mentions(text), *([text] * (len(self._patterns) - 1))]
-        found = [_next(pattern, given, 0) for pattern, given in zip(self._patterns, texts, strict=True)]
+        shown = _without_mentions(text)
+        lowered = shown.lower()
+        single, every = _shared()
+        scans = [scan for scan in single if scan.may_match(lowered)]
+        if len(scans) > _MAX_SCANS:
+            scans = [every]
+        texts = [shown] * len(scans) + [text] * len(self._extra)
+        scans += self._extra
+        found = [_next(scan.pattern, given, 0) for scan, given in zip(scans, texts, strict=True)]
         pos = 0
         while True:
             for index, match in enumerate(found):
                 if match is not None and match.start() < pos:
-                    found[index] = _next(self._patterns[index], texts[index], pos)
+                    found[index] = _next(scans[index].pattern, texts[index], pos)
             live = [(match.start(), index, match) for index, match in enumerate(found) if match is not None]
             if not live:
                 return
             _, index, match = min(live, key=lambda item: item[:2])
-            yield index, match
+            yield scans[index], match
             pos = match.end()
 
     def mask(self, text: str) -> tuple[str, int, int]:
@@ -259,8 +350,8 @@ class Redactor:
         counts = [0, 0]
         out: list[str] = []
         pos = 0
-        for index, match in self._matches(text):
-            out.append(text[pos : match.start()] + _replace(text, match, index, counts))
+        for scan, match in self._matches(text):
+            out.append(text[pos : match.start()] + _replace(text, match, scan.rows, counts))
             pos = match.end()
         out.append(text[pos:])
         return "".join(out), counts[0], counts[1]
@@ -271,7 +362,11 @@ class Redactor:
         @param text (str): the text before it was masked.
         @return (int): the whole percent of its characters inside private blocks, rounded down.
         """
-        hidden = sum(len(match[0]) for index, match in self._matches(text) if index == 0 and match[2] is not None)
+        hidden = sum(
+            len(match[0])
+            for scan, match in self._matches(text)
+            if scan.rows and scan.rows[0][2] == "[private]" and match[2] is not None
+        )
         return hidden * 100 // max(len(text), 1)
 
     def mask_evidence(self, evidence: list[_Quoted]) -> tuple[list[_Quoted], int, int]:
@@ -307,20 +402,19 @@ class Redactor:
         return facts.model_copy(update={"relations": relations}), secrets, private
 
 
-def _replace(text: str, match: re.Match[str], index: int, counts: list[int]) -> str:
+def _replace(text: str, match: re.Match[str], rows: Sequence[tuple[str, str, str]], counts: list[int]) -> str:
     """Build the mask for one match and count it as a secret or a private block.
 
     @param text (str): the text the match is in.
     @param match (re.Match[str]): the match.
-    @param index (int): 0 for the shared patterns, or the extra pattern's place after them.
+    @param rows (Sequence[tuple[str, str, str]]): the patterns of the scan, or none for an extra pattern.
     @param counts (list[int]): the secrets and private blocks masked so far, updated in place.
     @return (str): the text that replaces the match.
     """
-    if index == 0:
-        for group, (_, _, mask) in enumerate(_BRANCHES):
-            if match.group(2 * group + 2) is not None:
-                counts[group == 0] += 1
-                return text[slice(*match.span(2 * group + 1))] + mask
+    for index, (_, _, mask) in enumerate(rows):
+        if match.group(2 * index + 2) is not None:
+            counts[mask == "[private]"] += 1
+            return text[slice(*match.span(2 * index + 1))] + mask
     counts[0] += 1
     return "[redacted]"
 
