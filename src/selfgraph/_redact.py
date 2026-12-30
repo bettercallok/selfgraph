@@ -17,6 +17,7 @@ _Quoted = TypeVar("_Quoted", Evidence, EvidenceInput)
 _NAME = r"""\b[A-Za-z0-9_.-]{0,40}(?:key|secret|token|password|passwd|pwd)(?![A-Za-z0-9_.-])["']?[ \t]*"""
 _QUOTED = r'"[^"\r\n]+"|' + r"'[^'\r\n]+'"
 _VALUE = r"""[^ \t\r\n"'`,;&()]"""
+_NEAR = _VALUE + "{0,2048}"
 PATTERNS: tuple[tuple[str, str, str], ...] = (
     ("", r"<private>[\s\S]*?(?:</private>|(?![\s\S]))", "[private]"),
     (
@@ -42,7 +43,7 @@ PATTERNS: tuple[tuple[str, str, str], ...] = (
     ("", r"\bhf_[A-Za-z0-9]{30,}", "[redacted]"),
     ("", r"\bnpm_[A-Za-z0-9]{36,}", "[redacted]"),
     ("", r"\bpypi-[A-Za-z0-9_-]{50,}", "[redacted]"),
-    ("", r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}", "[redacted]"),
+    ("", r"\beyJ[A-Za-z0-9_-]{10,2048}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}", "[redacted]"),
     ("", r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}", "[redacted]"),
     ("", r"\bya29\.[A-Za-z0-9_-]{20,}", "[redacted]"),
     ("", r"\bdo[opr]_v1_[a-f0-9]{64}", "[redacted]"),
@@ -81,10 +82,10 @@ PATTERNS: tuple[tuple[str, str, str], ...] = (
     (r"[?&;]sig=", r"(?=[A-Za-z%+/_-]*[0-9])[A-Za-z0-9%+/_-]{20,}={0,2}|[A-Za-z0-9+/]{43}=", "[redacted]"),
     (
         _NAME + r"=[ \t]*",
-        _QUOTED + rf"""|(?![=>\[])(?={_VALUE}*[0-9])(?={_VALUE}*[A-Za-z]){_VALUE}{{6,}}(?![^ \t\r\n"'`,;&)])""",
+        _QUOTED + rf"|(?![=>\[])(?={_NEAR}[0-9])(?={_NEAR}[A-Za-z])(?!{_NEAR}\(){_VALUE}{{6,}}",
         "[redacted]",
     ),
-    (_NAME + r":[ \t]*", _QUOTED + rf"|(?={_VALUE}*[0-9]){_VALUE}{{8,}}", "[redacted]"),
+    (_NAME + r":[ \t]*", _QUOTED + rf"|(?={_NEAR}[0-9]){_VALUE}{{8,}}", "[redacted]"),
 )
 _FLAGS = re.ASCII | re.IGNORECASE
 

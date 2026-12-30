@@ -783,6 +783,10 @@ history:
   `max_tokens=1024`, `primary_key=True`, and `key=lambda x: x[1]` stay as
   written, and so does an all-letter value such as `PASSWORD=hunter`; quote it
   or add a pattern if you need it masked.
+- To keep masking fast on long text without spaces, these checks read a limited
+  distance. An unquoted value is judged by about its first 2,048 characters, so
+  one whose first digit comes later stays as written, and so does a JSON Web
+  Token whose first part is longer than that.
 
 The same pass masks relation evidence quotes in `insert.facts`, in the facts
 given to `insert.text`, and in `relations.create` and `relations.update`, which

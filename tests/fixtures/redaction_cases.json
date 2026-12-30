@@ -19,7 +19,7 @@
     ["", "\\bhf_[A-Za-z0-9]{30,}", "[redacted]"],
     ["", "\\bnpm_[A-Za-z0-9]{36,}", "[redacted]"],
     ["", "\\bpypi-[A-Za-z0-9_-]{50,}", "[redacted]"],
-    ["", "\\beyJ[A-Za-z0-9_-]{10,}\\.eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}", "[redacted]"],
+    ["", "\\beyJ[A-Za-z0-9_-]{10,2048}\\.eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}", "[redacted]"],
     ["", "\\bSG\\.[A-Za-z0-9_-]{16,}\\.[A-Za-z0-9_-]{16,}", "[redacted]"],
     ["", "\\bya29\\.[A-Za-z0-9_-]{20,}", "[redacted]"],
     ["", "\\bdo[opr]_v1_[a-f0-9]{64}", "[redacted]"],
@@ -46,8 +46,8 @@
     ["\\bAuthorization[\"']?:[ \\t]*[\"']?Token[ \\t]+", "(?=[A-Za-z._~+/=-]*[0-9])[A-Za-z0-9._~+/=-]{16,}", "[redacted]"],
     ["[\"']auth[\"'][ \\t\\r\\n]*:[ \\t\\r\\n]*[\"']", "(?=[A-Za-z]*[0-9+/=]|[A-Za-z]{24})(?=(?:[A-Za-z0-9+/]{4})*?(?:O[g-v]|[A-Za-z0-9+/][DTjz][o-r]|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]6))(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{4}|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{2}==)(?=[\"'])", "[redacted]"],
     ["[?&;]sig=", "(?=[A-Za-z%+/_-]*[0-9])[A-Za-z0-9%+/_-]{20,}={0,2}|[A-Za-z0-9+/]{43}=", "[redacted]"],
-    ["\\b[A-Za-z0-9_.-]{0,40}(?:key|secret|token|password|passwd|pwd)(?![A-Za-z0-9_.-])[\"']?[ \\t]*=[ \\t]*", "\"[^\"\\r\\n]+\"|'[^'\\r\\n]+'|(?![=>\\[])(?=[^ \\t\\r\\n\"'`,;&()]*[0-9])(?=[^ \\t\\r\\n\"'`,;&()]*[A-Za-z])[^ \\t\\r\\n\"'`,;&()]{6,}(?![^ \\t\\r\\n\"'`,;&)])", "[redacted]"],
-    ["\\b[A-Za-z0-9_.-]{0,40}(?:key|secret|token|password|passwd|pwd)(?![A-Za-z0-9_.-])[\"']?[ \\t]*:[ \\t]*", "\"[^\"\\r\\n]+\"|'[^'\\r\\n]+'|(?=[^ \\t\\r\\n\"'`,;&()]*[0-9])[^ \\t\\r\\n\"'`,;&()]{8,}", "[redacted]"]
+    ["\\b[A-Za-z0-9_.-]{0,40}(?:key|secret|token|password|passwd|pwd)(?![A-Za-z0-9_.-])[\"']?[ \\t]*=[ \\t]*", "\"[^\"\\r\\n]+\"|'[^'\\r\\n]+'|(?![=>\\[])(?=[^ \\t\\r\\n\"'`,;&()]{0,2048}[0-9])(?=[^ \\t\\r\\n\"'`,;&()]{0,2048}[A-Za-z])(?![^ \\t\\r\\n\"'`,;&()]{0,2048}\\()[^ \\t\\r\\n\"'`,;&()]{6,}", "[redacted]"],
+    ["\\b[A-Za-z0-9_.-]{0,40}(?:key|secret|token|password|passwd|pwd)(?![A-Za-z0-9_.-])[\"']?[ \\t]*:[ \\t]*", "\"[^\"\\r\\n]+\"|'[^'\\r\\n]+'|(?=[^ \\t\\r\\n\"'`,;&()]{0,2048}[0-9])[^ \\t\\r\\n\"'`,;&()]{8,}", "[redacted]"]
   ],
   "cases": [
     {"name": "issue example", "text": "Ann set OPENAI_API_KEY=sk-proj-FAKEfakeFAKEfake0000notreal0000 for the staging job.\n<private>Ann's home address is 12 Elm Street.</private>\nAnn works at Acme.", "redacted": "Ann set OPENAI_API_KEY=[redacted] for the staging job.\n[private]\nAnn works at Acme.", "secrets": 1, "private": 1},

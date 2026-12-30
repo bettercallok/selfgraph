@@ -9,6 +9,7 @@ export type Redact = boolean | readonly string[];
 const NAME = String.raw`\b[A-Za-z0-9_.-]{0,40}(?:key|secret|token|password|passwd|pwd)(?![A-Za-z0-9_.-])["']?[ \t]*`;
 const QUOTED = String.raw`"[^"\r\n]+"|'[^'\r\n]+'`;
 const VALUE = String.raw`[^ \t\r\n"'${"`"},;&()]`;
+const NEAR = `${VALUE}{0,2048}`;
 export const PATTERNS: ReadonlyArray<readonly [string, string, string]> = [
   ["", String.raw`<private>[\s\S]*?(?:</private>|(?![\s\S]))`, "[private]"],
   [
@@ -33,7 +34,7 @@ export const PATTERNS: ReadonlyArray<readonly [string, string, string]> = [
   ["", String.raw`\bhf_[A-Za-z0-9]{30,}`, "[redacted]"],
   ["", String.raw`\bnpm_[A-Za-z0-9]{36,}`, "[redacted]"],
   ["", String.raw`\bpypi-[A-Za-z0-9_-]{50,}`, "[redacted]"],
-  ["", String.raw`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`, "[redacted]"],
+  ["", String.raw`\beyJ[A-Za-z0-9_-]{10,2048}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`, "[redacted]"],
   ["", String.raw`\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}`, "[redacted]"],
   ["", String.raw`\bya29\.[A-Za-z0-9_-]{20,}`, "[redacted]"],
   ["", String.raw`\bdo[opr]_v1_[a-f0-9]{64}`, "[redacted]"],
@@ -70,10 +71,10 @@ export const PATTERNS: ReadonlyArray<readonly [string, string, string]> = [
   ["[?&;]sig=", "(?=[A-Za-z%+/_-]*[0-9])[A-Za-z0-9%+/_-]{20,}={0,2}|[A-Za-z0-9+/]{43}=", "[redacted]"],
   [
     `${NAME}=[ \\t]*`,
-    `${QUOTED}|(?![=>\\[])(?=${VALUE}*[0-9])(?=${VALUE}*[A-Za-z])${VALUE}{6,}(?![^ \\t\\r\\n"'\`,;&)])`,
+    `${QUOTED}|(?![=>\\[])(?=${NEAR}[0-9])(?=${NEAR}[A-Za-z])(?!${NEAR}\\()${VALUE}{6,}`,
     "[redacted]",
   ],
-  [`${NAME}:[ \\t]*`, `${QUOTED}|(?=${VALUE}*[0-9])${VALUE}{8,}`, "[redacted]"],
+  [`${NAME}:[ \\t]*`, `${QUOTED}|(?=${NEAR}[0-9])${VALUE}{8,}`, "[redacted]"],
 ];
 
 /**

@@ -99,6 +99,28 @@ it("masks a secret after long text in linear time", () => {
   }
 });
 
+it.each([
+  ["key:", ""],
+  ["eyJ-", ""],
+  ["eyJ-", ".eyJ-"],
+  ["x_key=", ""],
+  ["x_key=1", "("],
+])("masks a long run of %j ending in %j in linear time", (part, end) => {
+  const text = part.repeat(160_000 / part.length) + end;
+  const started = performance.now();
+  const [masked] = redactor(true)!.mask(`${text} GOCSPX-FAKEfakeFAKEfake0000`);
+  expect(performance.now() - started).toBeLessThan(5000);
+  expect(masked.endsWith(" [redacted]")).toBe(true);
+});
+
+it("masks a long secret up to the read limit", () => {
+  const late = `${"a".repeat(2048)}7${"b".repeat(5000)}`;
+  const jwt = `eyJ${"a".repeat(2048)}.eyJ${"b".repeat(5000)}.${"c".repeat(5000)}`;
+  const call = `key=${"a1".repeat(1024)}(x)`;
+  const text = `api_key: ${late} api_key=${late} ${jwt} ${call}`;
+  expect(redactor(true)!.mask(text)).toEqual([`api_key: [redacted] api_key=[redacted] [redacted] ${call}`, 3, 0]);
+});
+
 it("masks the shared cases the Python SDK masks, with the same pattern list", () => {
   expect(PATTERNS.map((p) => [...p])).toEqual(SHARED.patterns);
   for (const c of SHARED.cases) {
