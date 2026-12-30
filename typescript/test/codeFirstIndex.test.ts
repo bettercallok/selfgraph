@@ -1,6 +1,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import * as cache from "../src/code/cache.js";
 import { available } from "../src/code/parse.js";
 import { KuzuStore, SelfGraph, SQLiteStore } from "../src/index.js";
 import * as labels from "../src/labels.js";
@@ -70,6 +71,9 @@ async function cleanIndex(store: Store): Promise<string[]> {
 }
 
 describe.skipIf(!available("python"))("first code index", () => {
+  beforeEach(() => {
+    vi.spyOn(cache, "saveCache").mockResolvedValue(undefined);
+  });
   const sqlite = tempDir("sg-first-sqlite-");
   const kinds = {
     sqlite: { open: (path: string) => new SQLiteStore(path), path: (name: string) => join(sqlite, name) },
