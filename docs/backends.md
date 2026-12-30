@@ -292,16 +292,19 @@ same ids and records as every other store.
   between any two batches. The first read after a large load, or on a file made
   before the index existed, takes longer: about a minute for 25,000 chunks. A
   read-only file without the index, or with such notes pending, reads every
-  chunk. The index adds about 9% to a file with extracted facts, and about 80%
-  with `extraction="off"`. Deleting a chunk takes its words out in the same
-  transaction. The number in the table names changes with the word rules or the
-  layout. A release removes indexes with a lower number only at the moment it
-  builds its own, never later. So when an older release opens the file again,
-  it builds its index once more, and from then on both stay and neither is
-  built again. The next higher number removes them all. A graph that was open
-  when a newer release removed its index reads every chunk until it is opened
-  again, and so does a read-only file with only another number. Release 0.4.0
-  has no word index and reads every chunk; the triggers note what it writes.
+  chunk. An open store keeps the list of a namespace's current chunks (their
+  ids and digests, no text, for at most 40,000 chunks) and reads it again after
+  any write to the file, by itself or by another process. The index adds about
+  9% to a file with extracted facts, and about 80% with `extraction="off"`.
+  Deleting a chunk takes its words out in the same transaction. The number in
+  the table names changes with the word rules or the layout. A release removes
+  indexes with a lower number only at the moment it builds its own, never
+  later. So when an older release opens the file again, it builds its index
+  once more, and from then on both stay and neither is built again. The next
+  higher number removes them all. A graph that was open when a newer release
+  removed its index reads every chunk until it is opened again, and so does a
+  read-only file with only another number. Release 0.4.0 has no word index and
+  reads every chunk; the triggers note what it writes.
 - The file does not shrink after `maintenance.prune`, `drop_namespace`, or
   `sources.erase`: SQLite keeps the freed pages and reuses them for later
   writes. To give the space back, close every graph and process that has the
@@ -1151,8 +1154,9 @@ several entity types in one call, for a store that keeps no second label.
 
 `hold_writes()` (`holdWrites`) lets a store that commits each statement on its own
 commit a whole write at once. SelfGraph calls it inside `transaction()` when a code
-file is indexed for the first time. From then on the store keeps the writes and
-commits them together when the transaction ends, or drops them when it fails. Reads
+file is indexed for the first time. From then on the store keeps the writes, with
+deletions and updates in their order, and commits them together when the transaction
+ends, or drops them when it fails. A raw Cypher statement still runs at once. Reads
 until then return the graph as it was before those writes. `KuzuStore` and
 `LadybugStore` implement it.
 
@@ -1278,8 +1282,7 @@ You do the setup. Self Graph never changes anything in your database.
    ```python
    import asyncio
 
-   from selfgraph import SelfGraph
-   from selfgraph.stores.pg_hydradb import PgHydraDBStore
+   from selfgraph import PgHydraDBStore, SelfGraph
 
 
    async def main():
