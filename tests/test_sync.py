@@ -1144,7 +1144,7 @@ def test_2238_an_edit_cut_off_at_any_write_and_then_reverted_leaves_nothing(via,
 
     def state(g):
         hits = run(g.search("ann works", kinds=["passage"])).hits
-        relations = [r for r in run(g.relations.list()).items if run(g.relations.evidence(r.id)).items]
+        relations = run(g.relations.list()).items
         return sorted(h.passage.text for h in hits), sorted((r.id, r.source_count) for r in relations)
 
     g, _ = written()

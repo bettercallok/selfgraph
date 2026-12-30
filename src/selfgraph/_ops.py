@@ -8131,8 +8131,9 @@ async def current_versions(runner: GraphPrimitives, ns: str, source_id: str) -> 
     return _unreplaced(await _versions(runner, ns, source_id))
 
 
-async def multiple_versions(runner: GraphPrimitives, ns: str, source_ids: list[str]) -> set[str]:
-    """List the sources with more than one version no other replaced, linked or left unlinked by a stopped insert.
+async def stopped_sources(runner: GraphPrimitives, ns: str, source_ids: list[str]) -> set[str]:
+    """List the sources a stopped insert left part way: one of their versions is marked unfinished, or more than one is
+    not replaced, linked or not.
 
     @param runner (GraphPrimitives): graph runner.
     @param ns (str): namespace.
@@ -8141,7 +8142,8 @@ async def multiple_versions(runner: GraphPrimitives, ns: str, source_ids: list[s
     """
     rows = await _nodes_where(runner, ns, L_SOURCE_VERSION, "source_id", source_ids)
     held = Counter(row["source_id"] for row in rows if row.get("replaced_by") is None)
-    return {source_id for source_id, count in held.items() if count > 1}
+    marked = {row["source_id"] for row in rows if row.get("unfinished")}
+    return marked | {source_id for source_id, count in held.items() if count > 1}
 
 
 async def only_current_versions(runner: GraphPrimitives, ns: str, source_ids: list[str]) -> dict[str, dict]:

@@ -137,10 +137,8 @@ function suite(spec: StoreSpec): void {
       };
       const state = async (g: SelfGraph) => {
         const { hits } = await g.search("ann works", { kinds: ["passage"] });
-        const sourced: string[] = [];
-        for (const r of (await g.relations.list()).items)
-          if ((await g.relations.evidence(r.id)).items.length) sourced.push(`${r.id} ${r.source_count}`);
-        return [hits.map((h) => h.passage!.text).sort(), sourced.sort()];
+        const { items } = await g.relations.list();
+        return [hits.map((h) => h.passage!.text).sort(), items.map((r) => `${r.id} ${r.source_count}`).sort()];
       };
 
       const [whole] = await written();

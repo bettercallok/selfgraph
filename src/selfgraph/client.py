@@ -2185,10 +2185,10 @@ class SelfGraph:
             replace_source replaces anything; what it raises cancels the write.
         @param progress (Callable[[int, int], object] | None): called with the facts written so far and the total after
             each kind of fact is written.
-        @param stopped (bool | None): given by code.index, whether an earlier run stopped while writing this source,
-            else None. Unless the store holds a new source's writes to commit them whole, its versions are marked
-            unfinished while written, and their evidence goes out before the facts, so the next run finds what a stopped
-            one left, retires what the file no longer states, and counts again.
+        @param stopped (bool | None): given by code.index and by a text that replaces its source, whether an earlier
+            run stopped while writing this source, else None. Unless the store holds a new source's writes to commit
+            them whole, its versions are marked unfinished while written, and their evidence goes out before the facts,
+            so the next run finds what a stopped one left, retires what the source no longer states, and counts again.
         @return (InsertResult): the insert result.
         """
         await self._ensure_ready()

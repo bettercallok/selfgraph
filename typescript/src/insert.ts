@@ -585,7 +585,7 @@ export interface Provenance {
   held_facts?: HeldFact[];
   sizes?: [number, number] | null;
   progress?: ((done: number, total: number) => unknown) | null;
-  /** Given by code.index: whether an earlier run stopped while writing this source. Its versions are marked unfinished while written, and their evidence goes out before the facts, so the next run finds what a stopped one left, retires what the file no longer states, and counts again. */
+  /** Given by code.index and by a text that replaces its source: whether an earlier run stopped while writing this source. Its versions are marked unfinished while written, and their evidence goes out before the facts, so the next run finds what a stopped one left, retires what the source no longer states, and counts again. */
   stopped?: boolean;
 }
 
@@ -1221,13 +1221,13 @@ export class Insert {
   }
 
   /**
-   * Pick, among sources whose current text is given again, those that also hold what a stopped insert left.
+   * Pick the sources that hold what a stopped insert left, which the next replacing insert has to clear.
    *
    * @param sourceIds (string[]): the source ids.
-   * @return (Promise<Set<string>>): the ids of the sources to write again, so that what the stopped insert left is replaced.
+   * @return (Promise<Set<string>>): the ids of those sources.
    */
   private stopped(sourceIds: string[]): Promise<Set<string>> {
-    return this.graph.read((store, ns) => ops.multipleVersions(store, ns, sourceIds));
+    return this.graph.read((store, ns) => ops.stoppedSources(store, ns, sourceIds));
   }
 
   /**
@@ -1398,12 +1398,13 @@ export class Insert {
     );
     const tier = this.tierOf(extractor);
     const settings = fingerprint(extractor, tier, chunking, sizes);
+    const stopped = replaceSource ? (await this.stopped([sourceId])).size > 0 : undefined;
     if (!force) {
       const version = ids.textVersionId(sourceId, text, sizes);
       const [current, stored] = await this.storedVersion(sourceId, version);
       const held = replaceSource ? current.length === 1 && current[0] === version : current.includes(version);
       const same = deepEqual(versionFields(options.metadata ?? null, eventTime), appliedFields(stored));
-      if (held && same && fresh(stored, settings) && !(replaceSource && (await this.stopped([sourceId])).size))
+      if (held && same && !stopped && fresh(stored, settings))
         return unchanged(sourceId, version, replaceSource ? await this.kept(sourceId) : null);
     }
     const document: ParsedDocument = { text, media_type: "text/plain", metadata: { ...(options.metadata ?? {}) } };
@@ -1441,6 +1442,7 @@ export class Insert {
         held_titles: extractor instanceof LLMExtractor ? extractor.heldTitles : new Set(),
         held_facts: extractor instanceof LLMExtractor ? extractor.heldFacts : [],
         sizes,
+        stopped,
       },
       activeSchema,
       options.schema_mode ?? null,

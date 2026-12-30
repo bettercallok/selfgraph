@@ -330,17 +330,13 @@ class Insert:
         )
         tier = self._tier(extractor)
         fingerprint = _fingerprint(extractor, tier, chunking, sizes)
+        stopped = bool(await self._stopped([source_id])) if replace_source else None
         if not force:
             version = text_version_id(source_id, text, sizes)
             current, stored = await self._version(source_id, version)
             held = current == [version] if replace_source else version in current
             same = version_fields(metadata, event_time) == applied_fields(stored)
-            if (
-                held
-                and same
-                and _fresh(stored, fingerprint)
-                and not (replace_source and await self._stopped([source_id]))
-            ):
+            if held and same and not stopped and _fresh(stored, fingerprint):
                 return _unchanged(source_id, version, await self._kept(source_id) if replace_source else None)
         document = ParsedDocument(text=text, media_type="text/plain", metadata=dict(metadata or {}))
         facts, found, hidden = _masked(await self._extract(extractor, document), rules)
@@ -381,6 +377,7 @@ class Insert:
             held_titles=extractor.held_titles if isinstance(extractor, LLMExtractor) else frozenset(),
             held_facts=extractor.held_facts if isinstance(extractor, LLMExtractor) else (),
             sizes=sizes,
+            stopped=stopped,
         )
 
     async def _llm_facts(
@@ -416,12 +413,12 @@ class Insert:
         return masked, await _ops.only_current_versions(await self._c._reader(), self._c.namespace, list(masked))
 
     async def _stopped(self, source_ids: list[str]) -> set[str]:
-        """Pick, among sources whose current text is given again, those that also hold what a stopped insert left.
+        """Pick the sources that hold what a stopped insert left, which the next replacing insert has to clear.
 
         @param source_ids (list[str]): the source ids.
-        @return (set[str]): the ids of the sources to write again, so that what the stopped insert left is replaced.
+        @return (set[str]): the ids of those sources.
         """
-        return await _ops.multiple_versions(await self._c._reader(), self._c.namespace, source_ids)
+        return await _ops.stopped_sources(await self._c._reader(), self._c.namespace, source_ids)
 
     async def _version(
         self, source_id: str, version: str, only: dict[str, Any] | None = None
