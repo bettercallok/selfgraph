@@ -1054,7 +1054,8 @@ and `relations` the indexed files state, and the relations `retired`), and
 Run `graph.code.index` again after an edit and only what changed is written:
 
 - A file whose text and facts match its current source version is `unchanged`.
-  It costs no write and its `source_diff` is null. Text is read as
+  It costs no write and its `source_diff` is null; only the first run on a graph
+  an earlier release indexed marks each file as indexed. Text is read as
   [`insert.text`](inserting.md#replacing-a-source) reads it, with LF line
   endings and no leading BOM, so a checkout that only changes line endings
   leaves every file `unchanged`, and lines and offsets count into that text.
@@ -1064,6 +1065,10 @@ Run `graph.code.index` again after an edit and only what changed is written:
 - A file whose text is unchanged but whose resolved calls or imports changed,
   because a file it uses changed or was deleted, is `updated` too, and the edges
   it no longer states are retired.
+- A file whose `File` entity was deleted, as with `entities.delete`, is `updated`
+  also when its text is unchanged, and so is each file that imports it, which
+  brings back the edges the delete removed. When the file is gone too, it is
+  `removed`.
 - A new file is `added`.
 - A run that is stopped part way leaves the files before that point indexed, and
   the next run finishes the rest. SQLite and Kuzu commit each new file as a whole.
