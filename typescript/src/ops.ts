@@ -869,6 +869,52 @@ export async function liveSources(
 }
 
 /**
+ * Use the planned count or the current relation's count, recounting a retired relation from its evidence.
+ *
+ * @param runner (Runner): graph runner.
+ * @param ns (string): namespace.
+ * @param rel (Relation): the stored relation.
+ * @param counts (Map<string, number> | undefined): planned counts, consumed once per id.
+ * @param overrides (ReadonlyMap<string, Props> | undefined): pending source version rows keyed by id.
+ * @return (Promise<number>): the number of current sources.
+ */
+async function relationSourceCount(
+  runner: Runner,
+  ns: string,
+  rel: Relation,
+  counts?: Map<string, number>,
+  overrides?: ReadonlyMap<string, Props>,
+): Promise<number> {
+  if (counts?.has(rel.id)) return takeCount(counts, rel.id, rel.source_count);
+  if (rel.is_current) return rel.source_count;
+  const evidence = await nodesWhere(runner, ns, L_EVIDENCE, "target_id", [rel.id]);
+  const live = await liveSources(runner, ns, evidence, overrides);
+  return live.get(rel.id)?.size ?? 0;
+}
+
+/**
+ * Copy the stored counts into the insert result when a replaced version was saved again.
+ *
+ * @param runner (Runner): graph runner.
+ * @param ns (string): namespace.
+ * @param before (Props | null): the source version before this insert.
+ * @param relations (Relation[]): the relations returned by this insert.
+ * @return (Promise<void>): nothing.
+ */
+export async function refreshRevivedCounts(
+  runner: Runner,
+  ns: string,
+  before: Props | null,
+  relations: Relation[],
+): Promise<void> {
+  if (!before?.replaced_by) return;
+  for (const rel of relations) {
+    const current = await getRelationCurrent(runner, ns, rel.id);
+    if (current?.revision === rel.revision) rel.source_count = current.source_count;
+  }
+}
+
+/**
  * Store each entity's and current relation's source count where it differs from the stored one.
  *
  * @param runner (Runner): the graph runner.
@@ -5894,6 +5940,7 @@ async function applyWithdrawals(
  * @param kept (boolean): the moved relations were retired, not deleted.
  * @param back (readonly EdgeRow[]): the newest edge rows of other retired relations to bring back as well.
  * @param deleting (string | null): on deletion, the erased source id or empty string. Null for moves and retirements.
+ * @param overrides (ReadonlyMap<string, Props> | undefined): pending source version rows keyed by id.
  * @return (number): how many relations came back.
  */
 export async function resettleEndpoints(
@@ -5908,6 +5955,7 @@ export async function resettleEndpoints(
   kept = false,
   back: readonly EdgeRow[] = [],
   deleting: string | null = null,
+  overrides?: ReadonlyMap<string, Props>,
 ): Promise<number> {
   const limits = caps ?? new Map<string, RelationCap>();
   const slotsOf = (edge: EdgeRow) => capSlots(limits, edge.type, edge.from_id, edge.to_id);
@@ -6012,8 +6060,16 @@ export async function resettleEndpoints(
     const explicit = scheduledExplicitEnd(history.map(relationOf))?.invalidated_at ?? null;
     if (explicit !== null) explicitEnds.set(rel.id, explicit);
     if (ended.has(rel.id)) continue;
+    const source_count = await relationSourceCount(runner, ns, rel, undefined, overrides);
     const props = inPlace
-      ? { ...edge.props, is_current: true, invalidated_at: null, invalidated_by: null, invalidated_known_at: null }
+      ? {
+          ...edge.props,
+          source_count,
+          is_current: true,
+          invalidated_at: null,
+          invalidated_by: null,
+          invalidated_known_at: null,
+        }
       : encodeRelationProps({
           ns,
           id: rel.id,
@@ -6022,7 +6078,7 @@ export async function resettleEndpoints(
           event_time: start,
           created_at: at,
           is_current: true,
-          source_count: rel.source_count,
+          source_count,
         });
     if (explicit !== null)
       Object.assign(props, {
@@ -6079,6 +6135,7 @@ export async function resettleEndpoints(
  * @param written (Relation[]): the relations the insert wrote from the source version, in input order.
  * @param caps (ReadonlyMap<string, RelationCap> | null | undefined): the schema's max_count limits, or null without a schema.
  * @param at (Date): the write's timestamp, the created_at of each restored revision.
+ * @param overrides (ReadonlyMap<string, Props> | undefined): pending source version rows keyed by id.
  * @return (Relation[]): the written relations, each read again when it came back.
  */
 export async function restoreStated(
@@ -6089,6 +6146,7 @@ export async function restoreStated(
   written: Relation[],
   caps: ReadonlyMap<string, RelationCap> | null | undefined,
   at: Date,
+  overrides?: ReadonlyMap<string, Props>,
 ): Promise<Relation[]> {
   const stated = new Set(
     written
@@ -6097,7 +6155,7 @@ export async function restoreStated(
   );
   const allowed = async (ids: string[]) => new Set([...stated, ...(await statedElsewhere(runner, ns, sourceId, ids))]);
   const keep = new Set(written.map((rel) => rel.id));
-  if (!(await resettleRetired(runner, ns, retired, caps, at, allowed, keep))) return written;
+  if (!(await resettleRetired(runner, ns, retired, caps, at, allowed, keep, overrides))) return written;
   const out = [];
   for (const rel of written) out.push((await newestRelation(runner, ns, rel.id)) ?? rel);
   return out;
@@ -6113,6 +6171,7 @@ export async function restoreStated(
  * @param at (Date): the write's timestamp, the created_at of each restored revision.
  * @param only ((ids: string[]) => Promise<ReadonlySet<string>>): given the ids that would come back, reads those that may.
  * @param keep (ReadonlySet<string>): the ids only turns away that a source still states.
+ * @param overrides (ReadonlyMap<string, Props> | undefined): pending source version rows keyed by id.
  * @return (number): how many relations came back.
  */
 async function resettleRetired(
@@ -6123,6 +6182,7 @@ async function resettleRetired(
   at: Date,
   only: (ids: string[]) => Promise<ReadonlySet<string>>,
   keep: ReadonlySet<string> = new Set(),
+  overrides?: ReadonlyMap<string, Props>,
 ): Promise<number> {
   if (!caps) return 0;
   const edges = [...(await relationVersions(runner, ns, retired)).values()].map((found) => newestEdge(found)!);
@@ -6130,7 +6190,7 @@ async function resettleRetired(
     await runner.lockNode(ns, L_ENTITY, eid);
   }
   const back = await freedBy(runner, ns, edges, only);
-  return resettleEndpoints(runner, ns, edges, caps, at, false, only, keep, true, back);
+  return resettleEndpoints(runner, ns, edges, caps, at, false, only, keep, true, back, null, overrides);
 }
 
 /**
@@ -6482,7 +6542,7 @@ export async function upsertRelations(
       const returns = named === null && !prev.is_current && options.returned?.has(rid) === true;
       eventTime = named ?? inheritedStart(prev, options.contradiction, returns, createdAt);
       const effective = eventTime ?? createdAt;
-      const sources = takeCount(counts, rid, prev.source_count);
+      const sources = await relationSourceCount(runner, ns, prev, counts);
       const mergedProperties = mergeProps(prev.properties, rel.properties);
       let reassert = reasserts(prev, effective);
       const unchanged = deepEqual(prev.properties, mergedProperties) && toIso(prev.event_time) === toIso(eventTime);
@@ -6679,7 +6739,7 @@ export async function createRelation(
     event_time: args.event_time ?? null,
     created_at: createdAt,
     is_current: true,
-    source_count: counts.get(rid) ?? prior?.source_count ?? 0,
+    source_count: prior === null ? (counts.get(rid) ?? 0) : await relationSourceCount(runner, ns, prior, counts),
   });
   const [tracker, existing] = await contradictionCheck(runner, ns, options, [
     [rtype, args.from_entity, args.to_entity],
@@ -7455,18 +7515,46 @@ export function parseAsOf(
 }
 
 /**
+ * Report whether an opposite stance valid at the same time started after this one, or was written after it.
+ *
+ * @param version (T): the version valid at that time.
+ * @param rivals (ReadonlyArray<readonly T[]>): every version of each stance that ever retired it.
+ * @param at (AsOf): the valid time, and the time the graph knew it by.
+ * @return (boolean): true when the opposite stance holds instead.
+ */
+function outranked<T extends Relation | Preference>(
+  version: T,
+  rivals: ReadonlyArray<readonly T[]>,
+  at: AsOf,
+): boolean {
+  const start = epochMicros(effectiveTime(version));
+  return rivals.some((group) => {
+    const rival = versionAsOf(group, at);
+    if (rival === null) return false;
+    const other = epochMicros(effectiveTime(rival));
+    return other > start || (other === start && epochMicros(rival.created_at) > epochMicros(version.created_at));
+  });
+}
+
+/**
  * Pick the last version of a relation or preference valid at some time in asOf.window, as versionAsOf reads each time; with window.starts, the last one that took effect in it.
  *
  * @param versions (readonly T[]): every version of one relation or preference.
  * @param asOf (AsOf): the range, and the time the graph knew it by.
+ * @param rivals (ReadonlyArray<readonly T[]>): every version of each opposite stance that retired it; a time one of them holds instead does not count.
  * @return (T | null): the matching version, or null.
  */
-export function versionIn<T extends Relation | Preference>(versions: readonly T[], asOf: AsOf): T | null {
+export function versionIn<T extends Relation | Preference>(
+  versions: readonly T[],
+  asOf: AsOf,
+  rivals: ReadonlyArray<readonly T[]> = [],
+): T | null {
   const { start = null, end = null, starts = false } = asOf.window ?? {};
+  const known = versions.filter((v) => knownBy(v.created_at, asOf.known)).map((v) => asKnown(v, asOf.known));
+  const changes = [...known.map(effectiveTime), ...rivals.flat().map((v) => v.invalidated_at)];
   const inside = new Map<number, Date>();
-  for (const version of versions) {
-    if (!knownBy(version.created_at, asOf.known)) continue;
-    const t = effectiveTime(asKnown(version, asOf.known));
+  for (const t of changes) {
+    if (t == null) continue;
     const micros = epochMicros(t);
     if ((start === null || micros >= epochMicros(start)) && (end === null || micros < epochMicros(end))) {
       inside.set(micros, t);
@@ -7475,8 +7563,10 @@ export function versionIn<T extends Relation | Preference>(versions: readonly T[
   const times = [...inside.entries()].sort((a, b) => a[0] - b[0]).map(([, t]) => t);
   let found: T | null = null;
   for (const t of starts || start === null ? times : [start, ...times]) {
-    const version = versionAsOf(versions, { valid: t, known: asOf.known });
-    if (version !== null && (!starts || epochMicros(effectiveTime(version)) === epochMicros(t))) found = version;
+    const at = { valid: t, known: asOf.known };
+    const version = versionAsOf(versions, at);
+    if (version === null || (starts && epochMicros(effectiveTime(version)) !== epochMicros(t))) continue;
+    if (!outranked(version, rivals, at)) found = version;
   }
   return found;
 }
@@ -7607,6 +7697,41 @@ export function versionAsOf<T extends Relation | Preference>(versions: Iterable<
     });
   }
   return { ...picked, ...update };
+}
+
+/**
+ * Pick the preferences valid at a point in time or in a range, leaving out the times an opposite stance holds.
+ *
+ * A later statement can move the start of a stance back past the end it gave the opposite one, which keeps that end.
+ * Of two opposite stances valid at one time, the one that started later holds.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param edges (readonly EdgeRow[]): every version of the preferences to pick from.
+ * @param asOf (AsOf): the valid time or range, and the time the graph knew it by.
+ * @return (Promise<Preference[]>): the preferences valid then, in read order.
+ */
+async function stancesAsOf(runner: Runner, ns: string, edges: readonly EdgeRow[], asOf: AsOf): Promise<Preference[]> {
+  const held = new Map<string, Preference[]>();
+  for (const edge of edges) {
+    const group = held.get(idOf(edge.props));
+    if (group === undefined) held.set(idOf(edge.props), [preferenceOf(edge)]);
+    else group.push(preferenceOf(edge));
+  }
+  const picked = pickAsOf(edges, preferenceOf, asOf);
+  const retirers = new Map(
+    picked.map((p) => [p.id, new Set(held.get(p.id)!.flatMap((v) => v.invalidated_by ?? []))] as const),
+  );
+  const unread = [...new Set([...retirers.values()].flatMap((ids) => [...ids]))].filter((id) => !held.has(id));
+  if (unread.length) {
+    const rest = await relationVersions(runner, ns, unread.sort(comparePy), "preference");
+    for (const [id, group] of rest) held.set(id, group.map(preferenceOf));
+  }
+  return picked.flatMap((pref) => {
+    const rivals = [...retirers.get(pref.id)!].flatMap((id) => (held.has(id) ? [held.get(id)!] : []));
+    if (asOf.window && rivals.length) return versionIn(held.get(pref.id)!, asOf, rivals) ?? [];
+    return outranked(pref, rivals, asOf) ? [] : [pref];
+  });
 }
 
 /**
@@ -8271,7 +8396,7 @@ export async function preferencesAsOf(runner: Runner, ns: string, asOf: AsOf | n
   const edges = (await allEdges(runner, ns, { from_label: L_PROFILE, to_label: null }, PAGE)).filter((e) =>
     isPreferenceType(e.type),
   );
-  return pickAsOf(edges, preferenceOf, asked);
+  return stancesAsOf(runner, ns, edges, asked);
 }
 
 /**
@@ -9802,7 +9927,16 @@ export async function removeSource(
     false,
     erased,
   );
-  await resettleRetired(runner, ns, retired, caps, known, (ids) => statedElsewhere(runner, ns, sourceId, ids));
+  await resettleRetired(
+    runner,
+    ns,
+    retired,
+    caps,
+    known,
+    (ids) => statedElsewhere(runner, ns, sourceId, ids),
+    undefined,
+    new Map(marks),
+  );
   if (values) {
     await dropWithdrawnAliases(runner, ns, stale, known, marks);
     warnings.push(...(await withdrawValues(runner, ns, sourceId, marks, known))[2]);
@@ -11417,8 +11551,11 @@ export async function getPreference(
   at: AsOf | null = null,
 ): Promise<Preference | null> {
   requireStr("preference id", pid, "id");
-  if (at !== null && (!at.scheduled || at.scheduled.has(pid)))
-    return versionAsOf((await typedEdgeVersions(runner, ns, pid, isPreferenceType)).map(preferenceOf), at);
+  if (at !== null && (!at.scheduled || at.scheduled.has(pid))) {
+    const edges = await typedEdgeVersions(runner, ns, pid, isPreferenceType);
+    if (at.scheduled) return versionAsOf(edges.map(preferenceOf), at);
+    return (await stancesAsOf(runner, ns, edges, at))[0] ?? null;
+  }
   const edge = await runner.getCurrentEdge(ns, pid);
   return edge === null || !isPreferenceType(edge.type) ? null : preferenceOf(edge);
 }
@@ -12277,7 +12414,7 @@ export async function listPreferences(
   }
   if (args.at) {
     const edges = (await allEdges(runner, ns, filter)).filter((e) => isPreferenceType(e.type));
-    return pickAsOf(edges, preferenceOf, args.at).slice(args.skip, args.skip + args.limit);
+    return (await stancesAsOf(runner, ns, edges, args.at)).slice(args.skip, args.skip + args.limit);
   }
   return (await runner.matchEdges(ns, { ...filter, skip: args.skip, limit: args.limit })).map(preferenceOf);
 }
