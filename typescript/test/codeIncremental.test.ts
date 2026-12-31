@@ -646,47 +646,59 @@ describe.skipIf(!available("python"))("incremental code index", () => {
     expect([again.skipped, statuses(again)]).toEqual([[], {}]);
   });
 
-  it.each(["a", "z"])("gives a returning file %s.py the edges of its unchanged importers back", async (name) => {
+  const returns = [
+    ["a", "current"],
+    ["z", "current"],
+    ["a", "retired"],
+    ["z", "retired"],
+  ] as const;
+  it.each(returns)("gives a returning file %s.py the edges of its importers back, source %s", async (name, state) => {
     const files = { [`${name}.py`]: DEF("one"), "m.py": importer(name), "other.py": "x = 1\n" };
-    const root = tree(join(dir, `importer-${name}`), files);
+    const root = tree(join(dir, `importer-${name}-${state}`), files);
     const g = open();
     await g.code.index(root);
     const imports = [`file:m.py -> file:${name}.py`];
     expect(await current(g, "IMPORTS")).toEqual(imports);
     await g.entities.delete(`file:${name}.py`);
     expect(await current(g, "IMPORTS")).toEqual([]);
-    expect(statuses(await g.code.index(root))).toEqual({ [`${name}.py`]: "updated", "m.py": "updated" });
+    if (state === "retired") await g.sources.retire(`${name}.py`);
+    const status = state === "retired" ? "added" : "updated";
+    expect(statuses(await g.code.index(root))).toEqual({ [`${name}.py`]: status, "m.py": "updated" });
     expect(await current(g, "IMPORTS")).toEqual(imports);
     expect(await placeholders(g)).toEqual([]);
     expect(statuses(await g.code.index(root))).toEqual({});
   });
 
-  it.each(["a", "z"])("restores every importer after a run stopped while %s.py returned", async (name) => {
-    const files = { [`${name}.py`]: DEF("one"), "m.py": importer(name), "n.py": importer(name) };
-    const root = tree(join(dir, `importer-stopped-${name}`), files);
-    const g = open();
-    await g.code.index(root);
-    const imports = await current(g, "IMPORTS");
-    const { insert } = g.code as unknown as { insert: { apply: (...args: unknown[]) => Promise<unknown> } };
-    const apply = insert.apply.bind(insert);
-    for (const allowed of [1, 2]) {
-      await g.entities.delete(`file:${name}.py`);
-      let calls = 0;
-      const spy = vi.spyOn(insert, "apply").mockImplementation(async (...args) => {
-        if (calls++ === allowed) throw new Error("stopped");
-        return apply(...args);
-      });
-      try {
-        await expect(g.code.index(root)).rejects.toThrow("stopped");
-      } finally {
-        spy.mockRestore();
-      }
+  it.each(returns)(
+    "restores every importer after a run stopped while %s.py returned, source %s",
+    async (name, state) => {
+      const files = { [`${name}.py`]: DEF("one"), "m.py": importer(name), "n.py": importer(name) };
+      const root = tree(join(dir, `importer-stopped-${name}-${state}`), files);
+      const g = open();
       await g.code.index(root);
-      expect(await current(g, "IMPORTS")).toEqual(imports);
-      expect(await placeholders(g)).toEqual([]);
-      expect(statuses(await g.code.index(root))).toEqual({});
-    }
-  });
+      const imports = await current(g, "IMPORTS");
+      const { insert } = g.code as unknown as { insert: { apply: (...args: unknown[]) => Promise<unknown> } };
+      const apply = insert.apply.bind(insert);
+      for (const allowed of [1, 2]) {
+        await g.entities.delete(`file:${name}.py`);
+        if (state === "retired") await g.sources.retire(`${name}.py`);
+        let calls = 0;
+        const spy = vi.spyOn(insert, "apply").mockImplementation(async (...args) => {
+          if (calls++ === allowed) throw new Error("stopped");
+          return apply(...args);
+        });
+        try {
+          await expect(g.code.index(root)).rejects.toThrow("stopped");
+        } finally {
+          spy.mockRestore();
+        }
+        await g.code.index(root);
+        expect(await current(g, "IMPORTS")).toEqual(imports);
+        expect(await placeholders(g)).toEqual([]);
+        expect(statuses(await g.code.index(root))).toEqual({});
+      }
+    },
+  );
 
   it.each([
     ["facts, same text, replaces", OWNS_NOTE, DEF("one"), true],
@@ -715,6 +727,25 @@ describe.skipIf(!available("python"))("incremental code index", () => {
     rmSync(join(root, "a.py"));
     expect(statuses(await g.code.index(root))).toEqual({});
     expect(await held()).toEqual(before);
+  });
+
+  it.each(["edited", "gone"])("keeps facts added to an indexed file until its source is retired: %s", async (then) => {
+    const root = tree(join(dir, `note-shared-${then}`), { "a.py": DEF("one"), "b.py": DEF("b") });
+    const g = open();
+    await g.code.index(root);
+    await g.insert.text(DEF("one"), { source_id: "a.py", facts: OWNS_NOTE });
+    if (then === "edited") tree(root, { "a.py": DEF("two") });
+    else rmSync(join(root, "a.py"));
+    const result = await g.code.index(root);
+    expect([statuses(result), skips(result)]).toEqual([{}, [["a.py", "source_taken"]]]);
+    expect([(await marks(g))["a.py"], await current(g, "OWNS")]).toEqual([[false], ["person:ann -> service:app"]]);
+    await g.sources.retire("a.py");
+    tree(root, { "a.py": DEF("one") });
+    expect(statuses(await g.code.index(root))).toEqual({ "a.py": "added" });
+    expect([(await marks(g))["a.py"], await current(g, "OWNS")]).toEqual([[true], []]);
+    tree(root, { "a.py": DEF("two") });
+    const edited = await g.code.index(root);
+    expect([edited.skipped, statuses(edited)]).toEqual([[], { "a.py": "updated" }]);
   });
 
   it("never marks a replacing note as an indexed file", async () => {

@@ -132,7 +132,8 @@ async def record_source(
     @param unfinished (bool): mark the version unfinished until link_version, so code.index resumes a stopped write.
     @param waits (bool): the text is saved without its facts, so the version is marked waiting for them.
     @param code_index (bool): code.index writes the version, which is marked its own unless another insert wrote it too.
-        Any other insert takes that mark off for good, so the index never replaces or retires what it stored.
+        Any other insert takes that mark off until the version is replaced or retired, so the index never replaces or
+        retires what it stored.
     @return (tuple[str, list[Evidence], dict[str, Any]]): the source version id, one source-level evidence (chunk_id
         None), and the version row as written.
     """
@@ -144,7 +145,8 @@ async def record_source(
     split = chunk_by(parsed_text, chunking, sizes)
     stored = await runner.get_node(ns, L_SOURCE_VERSION, sv)
     marks = {k: True for k, held in (("incomplete", incomplete), ("unfinished", unfinished)) if held}
-    if code_index and (stored or {}).get("code_index") is not False:
+    shared = stored is not None and stored.get("code_index") is False and stored.get("replaced_by") is None
+    if code_index and not shared:
         marks["code_index"] = True
     elif stored is not None and stored.get("code_index") and not code_index:
         stored = {**stored, "code_index": False}

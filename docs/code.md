@@ -1068,7 +1068,7 @@ Run `graph.code.index` again after an edit and only what changed is written:
 - A file whose `File` entity was deleted, as with `entities.delete`, is `updated`
   also when its text is unchanged, and so is each file that imports it, which
   brings back the edges the delete removed. When the file is gone too, it is
-  `removed`.
+  `removed`. A file whose source was retired as well is `added`.
 - A new file is `added`.
 - A run that is stopped part way leaves the files before that point indexed, and
   the next run finishes the rest. SQLite and Kuzu commit each new file as a whole.
@@ -1084,9 +1084,10 @@ Run `graph.code.index` again after an edit and only what changed is written:
   `unreadable`, or `merge_conflict`, or any file under a directory that raised `unreadable_directory`,
   keeps what an earlier run indexed for it.
 - A file whose path is the id of a source another insert wrote, such as a note, is
-  skipped as `source_taken`. The run neither replaces nor retires that source, and
-  an earlier index of the file stays as it was. Other files link only to what that
-  index holds.
+  skipped as `source_taken`, also when that insert added facts to the file's own
+  text. The run neither replaces nor retires that source, and an earlier index of
+  the file stays as it was. Other files link only to what that index holds. After
+  `sources.retire`, the next run indexes the file again.
 
 A second index of an unchanged folder with the same options skips parsing and returns
 the recorded result, unless something else wrote to the namespace in between. The

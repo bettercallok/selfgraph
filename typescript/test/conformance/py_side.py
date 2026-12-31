@@ -8075,6 +8075,13 @@ async def code_deleted_files(graph):
         Path(root, "c.py").unlink()
         await index()
         await index()
+        await g.entities.delete("file:a.py")
+        for name in ("a.py", "d.py"):
+            await g.sources.retire(name)
+        await index()
+        await g.insert.text(files["b.py"], source_id="b.py", facts={"entities": []})
+        Path(root, "b.py").write_bytes(b"z = 1\n")
+        await index()
     links = [r for t in ("CONTAINS", "IMPORTS", "CALLS") for r in (await g.relations.list(type=t)).items]
     return to_jsonable(
         {

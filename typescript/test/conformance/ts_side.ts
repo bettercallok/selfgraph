@@ -8793,6 +8793,12 @@ async function codeDeletedFiles(graph: SelfGraph): Promise<unknown> {
     rmSync(join(root, "c.py"));
     await index();
     await index();
+    await g.entities.delete("file:a.py");
+    for (const name of ["a.py", "d.py"]) await g.sources.retire(name);
+    await index();
+    await g.insert.text(files["b.py"], { source_id: "b.py", facts: { entities: [] } });
+    writeFileSync(join(root, "b.py"), "z = 1\n");
+    await index();
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
