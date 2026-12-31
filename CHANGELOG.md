@@ -83,6 +83,7 @@ under Unreleased here.
 - `export obsidian` in TypeScript refuses a note whose link leads out of the vault through another link, as Python does (#2239).
 - The code index links TypeScript and JavaScript calls whose callee or receiver is written in parentheses or with `!`, `as`, `satisfies`, or `<T>`, so `code unused` and `code impact` no longer miss them (#2212).
 - `sources.erase` takes the erased source's `strength`, `about_entity`, and properties off a preference, and its `summary`, `rationale`, and `outcome_entity` off a decision, that another source also states. Evidence written before this release does not record these values, so erase leaves them. `unmerge` no longer writes a source's values into a decision written by hand that had kept its own (#1976).
+- The MCP `index_code` tool refuses a `file:` repository whose `objects` folder has a link, or an `info/alternates` line, that leads outside the working directory (#2152).
 
 ## 0.4.0
 
