@@ -3932,18 +3932,18 @@ interface CutSourceRestoreState {
 }
 
 /**
- * Run retire or replace_source with a failed write or restore, retry, and read the stored state back.
+ * Run retire, replace_source, or a reworded older source with a failed write or restore, retry, and read the stored state back.
  *
  * @param store (KuzuStore): the store.
  * @param ns (string): a fresh namespace.
- * @param mode ("retire" | "replace"): the source operation under test.
+ * @param mode ("retire" | "replace" | "reword"): the source operation under test.
  * @param cut (number | "restore" | null): a write index, "restore" to fail createEdges on the restored edge, or null.
  * @return (Promise<[number, CutSourceRestoreState]>): the number of store writes the first attempt made, and the state after retry.
  */
 async function cutSourceRestoreCase(
   store: KuzuStore,
   ns: string,
-  mode: "retire" | "replace",
+  mode: "retire" | "replace" | "reword",
   cut: number | "restore" | null,
 ): Promise<[number, CutSourceRestoreState]> {
   const schema = {
@@ -3971,14 +3971,14 @@ async function cutSourceRestoreCase(
   });
   const acme = ids.relationId("person:ann", "WORKS_AT", "company:acme");
   const globex = ids.relationId("person:ann", "WORKS_AT", "company:globex");
-  const act = () =>
-    mode === "retire"
-      ? graph.sources.retire("doc2")
-      : graph.insert.text("Ann moved on.", {
-          source_id: "doc2",
-          replace_source: true,
-          facts: { entities: [], relations: [] },
-        });
+  const act = async (): Promise<unknown> => {
+    if (mode === "retire") return graph.sources.retire("doc2");
+    const [text, source_id, facts] =
+      mode === "reword"
+        ? ["Ann is at Acme.", "doc1", worksAt("Acme")]
+        : ["Ann moved on.", "doc2", { entities: [], relations: [] }];
+    return graph.insert.text(text as string, { source_id: source_id as string, replace_source: true, facts });
+  };
   let writes = 0;
   if (cut === "restore") {
     const original = store.createEdges.bind(store);
@@ -4012,7 +4012,7 @@ async function cutSourceRestoreCase(
 }
 
 /**
- * Cut sources.retire and replace_source on restore and at every write, retry, and check the restored fact.
+ * Cut sources.retire, replace_source, and a reworded older source on restore and at every write, retry, and check the restored fact.
  *
  * @param path (string): a fresh Kuzu database path.
  * @return (Promise<Record<string, { whole: CutSourceRestoreState; restore_ok: boolean; failed_cuts: number[] }>>): per mode, the clean state, whether failing createEdges on restore recovered, and any failing cuts.
@@ -4022,7 +4022,7 @@ export async function cutSourceRestore(
 ): Promise<Record<string, { whole: CutSourceRestoreState; restore_ok: boolean; failed_cuts: number[] }>> {
   const store = new KuzuStore(path);
   const out: Record<string, { whole: CutSourceRestoreState; restore_ok: boolean; failed_cuts: number[] }> = {};
-  for (const mode of ["retire", "replace"] as const) {
+  for (const mode of ["retire", "replace", "reword"] as const) {
     const [writes, whole] = await cutSourceRestoreCase(store, `${mode}-clean`, mode, null);
     const [, restoreState] = await cutSourceRestoreCase(store, `${mode}-restore`, mode, "restore");
     const failed_cuts: number[] = [];

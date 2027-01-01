@@ -32,14 +32,14 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
   );
 
   it.skipIf(!live.get("kuzu"))(
-    "restores displaced max_count relations when retire or replace_source is retried after createEdges fails on restore",
+    "keeps the same current max_count relation when retire, replace_source, or a reworded source is retried after a failed write",
     async () => {
       const result = await cutSourceRestore(tempKuzu("selfgraph-conf-cut-"));
       for (const [mode, run] of Object.entries(result)) {
         expect(run.whole).toEqual({
-          current: ["company:acme"],
-          globex_current: false,
-          doc2_current: mode === "replace",
+          current: [mode === "reword" ? "company:globex" : "company:acme"],
+          globex_current: mode === "reword",
+          doc2_current: mode !== "retire",
         });
         expect(run.restore_ok).toBe(true);
         expect(run.failed_cuts).toEqual([]);

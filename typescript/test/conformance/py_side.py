@@ -9842,11 +9842,12 @@ async def cut_decision_deletes():
 
 
 async def cut_source_restore_case(store, ns, mode, cut):
-    """Run retire or replace_source with a failed write or restore, retry, and read the stored state back.
+    """Run retire, replace_source, or a reworded older source with a failed write or restore, retry, and read the
+    stored state back.
 
     @param store (KuzuStore): the store.
     @param ns (str): a fresh namespace.
-    @param mode (str): "retire" or "replace".
+    @param mode (str): "retire", "replace", or "reword".
     @param cut (int | str | None): a write index, "restore" to fail create_edges on the restored edge, or None.
     @return (tuple[int, dict]): the number of store writes the first attempt made, and the state after retry.
     """
@@ -9871,6 +9872,8 @@ async def cut_source_restore_case(store, ns, mode, cut):
     def act():
         if mode == "retire":
             return graph.sources.retire("doc2")
+        if mode == "reword":
+            return graph.insert.text("Ann is at Acme.", source_id="doc1", replace_source=True, facts=works_at("Acme"))
         return graph.insert.text(
             "Ann moved on.", source_id="doc2", replace_source=True, facts={"entities": [], "relations": []}
         )
@@ -9903,7 +9906,8 @@ async def cut_source_restore_case(store, ns, mode, cut):
 
 
 async def cut_source_restore():
-    """Cut sources.retire and replace_source on restore and at every write, retry, and check the restored fact.
+    """Cut sources.retire, replace_source, and a reworded older source on restore and at every write, retry, and check
+    the restored fact.
 
     @return (dict): per mode, the clean state, whether failing create_edges on restore recovered, and any failing cuts.
     """
@@ -9911,7 +9915,7 @@ async def cut_source_restore():
 
     store = KuzuStore(os.path.join(tempfile.mkdtemp(prefix="sg-conf-cut-"), "g.kuzu"))
     out = {}
-    for mode in ("retire", "replace"):
+    for mode in ("retire", "replace", "reword"):
         writes, whole = await cut_source_restore_case(store, f"{mode}-clean", mode, None)
         _, restore_state = await cut_source_restore_case(store, f"{mode}-restore", mode, "restore")
         cuts = [await cut_source_restore_case(store, f"{mode}-{cut}", mode, cut) for cut in range(writes)]

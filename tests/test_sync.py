@@ -1257,5 +1257,61 @@ def test_2238_a_stopped_save_without_facts_is_cleared_and_a_finished_one_is_kept
     assert writes == [] and [w.source_id for w in run(g.insert.waiting())] == ["a.md"]
 
 
+@pytest.mark.skipif(not AUTO_COMMIT, reason="only an auto-commit store keeps the writes before a cut")
+@pytest.mark.parametrize("case", ["reworded", "same text", "comes back", "two stops", "reverted"])
+def test_2347_an_edit_cut_off_at_any_write_and_run_again_keeps_the_same_current_facts(case, monkeypatch):
+    schema = {"relations": [{"type": "WORKS_AT", "from": {"max_count": 1}}]}
+
+    def put(g, text, company=None, stance="preference", source_id="a.md", **options):
+        names = ["ann", "tea", *([company] if company else [])]
+        works = {"from_entity": "thing:ann", "type": "WORKS_AT", "to_entity": f"thing:{company}"}
+        drinks = {"subject_entity": "thing:ann", "stance": stance, "key": "drink", "value_entity": "thing:tea"}
+        facts = {
+            "entities": [{"type": "Thing", "name": name} for name in names],
+            "relations": [works] if company else [],
+            "preferences": [drinks] if company else [],
+        }
+        run(g.insert.text(text, source_id=source_id, facts=facts, replace_source=True, **options))
+
+    first, again = ("Ann is at Acme.", "acme"), ("Ann works at Acme.", "acme")
+    edits, last, options = [again], again, {}
+    if case == "same text":
+        edits, last, options = [first], first, {"metadata": {"page": 2}}
+    elif case == "two stops":
+        edits.append(last := ("Ann still works at Acme.", "acme"))
+    elif case == "reverted":
+        edits, last = [("Ann works at Initech.", "initech")], first
+
+    def outcome(edits, cut=None):
+        g = fresh_graph("edit-again", schema=schema, contradiction="supersede")
+        put(g, *first)
+        put(g, "Ann is at Globex.", "globex", "disinterest", "b.md")
+        if case == "comes back":
+            put(g, "Ann is on leave.")
+        writes = []
+        for edit in edits:
+            with cut_store_write(g, monkeypatch, cut) as calls, suppress(ConnectionError):
+                put(g, *edit, **options)
+            writes = calls
+        stopped = [row for row in run(_ops._version_nodes(g.store, g.namespace, "a.md")) if row.get("unfinished")]
+        put(g, *last, **options)
+        rows = run(_ops._version_nodes(g.store, g.namespace, "a.md"))
+        assert not [row for row in rows if row.get("unfinished") or row.get("standing_json")]
+        relations = [(r.to_entity, r.source_count) for r in run(g.relations.list()).items]
+        stances = [p.stance for p in run(g.preferences.list("thing:ann")).items]
+        return (relations, stances), writes, stopped
+
+    want, _, _ = outcome([])
+    assert want[0] == [("thing:acme" if case == "comes back" else "thing:globex", 1)]
+    _, writes, _ = outcome(edits)
+    marked, failed = 0, {}
+    for cut in range(len(writes)):
+        got, _, stopped = outcome(edits, cut)
+        marked += bool(stopped)
+        if got != want and (case != "reverted" or stopped):
+            failed[cut] = got
+    assert failed == {} and marked > 4
+
+
 async def _lost(*args, **kwargs):
     raise ConnectionError("connection lost")

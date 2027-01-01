@@ -9322,14 +9322,50 @@ export async function sourceTargets(
 }
 
 /**
+ * List the versions of a source that were current before a stopped write of it began: the ones its unfinished versions
+ * recorded, or the current ones when none is unfinished.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param sourceId (string): the source id.
+ * @return (string[]): the version ids, empty when an unfinished version recorded none.
+ */
+export async function standingVersions(runner: Runner, ns: string, sourceId: string): Promise<string[]> {
+  const unfinished = (await versionNodes(runner, ns, sourceId)).filter((row) => row.unfinished);
+  if (!unfinished.length) return currentVersions(runner, ns, sourceId);
+  return dedupList(unfinished.flatMap((row) => loadsStored<string[]>(row, "standing_json", [], "array")));
+}
+
+/**
+ * List the ids some versions of a source have evidence on.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param sourceId (string): the source id.
+ * @param versions (readonly string[]): the source versions, from standingVersions.
+ * @return (Set<string>): the evidence target ids.
+ */
+export async function standingTargets(
+  runner: Runner,
+  ns: string,
+  sourceId: string,
+  versions: readonly string[],
+): Promise<Set<string>> {
+  const targets = new Set<string>();
+  for (const version of versions)
+    for (const target of await versionTargets(runner, ns, sourceId, version)) targets.add(target);
+  return targets;
+}
+
+/**
  * List the relations and preferences a source states again after its current versions stopped stating them.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param sourceId (string | null): the source whose text is replaced, or null for none.
- * @param prior (ReadonlySet<string>): the ids the source's current versions support, from sourceTargets.
+ * @param prior (ReadonlySet<string>): the ids the source's current versions support, from sourceTargets, or after a stopped write those it supported before that write, from standingTargets.
  * @param facts (ParsedExtraction): the facts the source's new text states.
- * @return (Set<string>): the ids whose evidence from the source is all from replaced versions.
+ * @return (Set<string>): the ids with evidence from the source that are not among those.
  */
 export async function returnedTargets(
   runner: Runner,
@@ -9431,7 +9467,7 @@ export function failedInPart(row: Props | null): boolean {
  * @param rows (Props[]): the version rows.
  */
 export async function clearMarks(runner: Runner, ns: string, rows: Props[]): Promise<void> {
-  const keys = ["incomplete", "unfinished", "facts_state", "facts_since", "facts_json"];
+  const keys = ["incomplete", "unfinished", "standing_json", "facts_state", "facts_since", "facts_json"];
   const write = (marked: (row: Props) => Props) =>
     runner.upsertNodes(
       ns,
@@ -9545,8 +9581,9 @@ const versionNodes = (runner: Runner, ns: string, sourceId: string): Promise<Pro
 /** Report whether a source version still has facts to retire: none replaced it, or a stopped code.index left it unfinished. */
 export const retirable = (row: Props): boolean => (row.replaced_by ?? null) === null || Boolean(row.unfinished);
 
-/** Take the mark of a stopped code.index off a version row, unchanged without the mark. */
-export const finished = (row: Props): Props => (row.unfinished ? { ...row, unfinished: null } : row);
+/** Take the mark of a stopped write off a version row, unchanged without the mark. */
+export const finished = (row: Props): Props =>
+  row.unfinished ? { ...row, unfinished: null, standing_json: null } : row;
 
 /** Keep the version ids no other version replaced, oldest first, by creation time and then id. */
 export const unreplaced = (rows: readonly Props[]): string[] =>
@@ -10284,7 +10321,7 @@ export async function removeSource(
   if (!rows.length) return null;
   const by = unreplaced(rows).at(-1) ?? idOf(rows.at(-1)!);
   if (resumes) {
-    const marked = rows.map((row): NodeRow => [idOf(row), { ...row, unfinished: true }]);
+    const marked = rows.map((row): NodeRow => [idOf(row), { ...finished(row), unfinished: true }]);
     await runner.upsertNodes(ns, L_SOURCE_VERSION, marked);
   }
   const stale = await sourceTargets(runner, ns, sourceId);

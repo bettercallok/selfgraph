@@ -8563,6 +8563,33 @@ async def source_targets(runner: GraphPrimitives, ns: str, source_id: str, only:
     return {row["target_id"] for row in rows if row.get("source_version") == only} - others
 
 
+async def standing_versions(runner: GraphPrimitives, ns: str, source_id: str) -> list[str]:
+    """List the versions of a source that were current before a stopped write of it began: the ones its unfinished
+    versions recorded, or the current ones when none is unfinished.
+
+    @param runner (GraphPrimitives): graph runner.
+    @param ns (str): namespace.
+    @param source_id (str): the source id.
+    @return (list[str]): the version ids, empty when an unfinished version recorded none.
+    """
+    unfinished = [row for row in await _version_nodes(runner, ns, source_id) if row.get("unfinished")]
+    if not unfinished:
+        return await current_versions(runner, ns, source_id)
+    return _dedup_list(sv for row in unfinished for sv in _stored_json(row, "standing_json", [], list))
+
+
+async def standing_targets(runner: GraphPrimitives, ns: str, source_id: str, versions: Iterable[str]) -> set[str]:
+    """List the ids some versions of a source have evidence on.
+
+    @param runner (GraphPrimitives): graph runner.
+    @param ns (str): namespace.
+    @param source_id (str): the source id.
+    @param versions (Iterable[str]): the source versions, from standing_versions.
+    @return (set[str]): the evidence target ids.
+    """
+    return {target for sv in versions for target in await _version_targets(runner, ns, source_id, sv)}
+
+
 def relation_ids(relations: Iterable[RelationInput]) -> set[str]:
     """The ids some relations are stored under. @param relations (Iterable[RelationInput]): the relations, resolved.
 
@@ -8579,9 +8606,10 @@ async def returned_targets(
     @param runner (GraphPrimitives): graph runner.
     @param ns (str): namespace.
     @param source_id (str | None): the source whose text is replaced, or None for none.
-    @param prior (Collection[str]): the ids the source's current versions support, from source_targets.
+    @param prior (Collection[str]): the ids the source's current versions support, from source_targets, or after a
+        stopped write those it supported before that write, from standing_targets.
     @param facts (Extraction): the facts the source's new text states.
-    @return (set[str]): the ids whose evidence from the source is all from replaced versions.
+    @return (set[str]): the ids with evidence from the source that are not among those.
     """
     if not source_id:
         return set()
@@ -8659,8 +8687,8 @@ def retirable(row: Mapping[str, Any]) -> bool:
 
 
 def finished(row: dict) -> dict:
-    """Take the mark of a stopped code.index off a version row. @return (dict): the row, unchanged without the mark."""
-    return {**row, "unfinished": None} if row.get("unfinished") else row
+    """Take the mark of a stopped write off a version row. @return (dict): the row, unchanged without the mark."""
+    return {**row, "unfinished": None, "standing_json": None} if row.get("unfinished") else row
 
 
 def _unreplaced(rows: list[dict]) -> list[str]:
@@ -8751,7 +8779,7 @@ async def clear_marks(runner: GraphPrimitives, ns: str, rows: list[dict]) -> Non
     @param rows (list[dict]): the version rows.
     @return (None): nothing.
     """
-    keys = ("incomplete", "unfinished", "facts_state", "facts_since", "facts_json")
+    keys = ("incomplete", "unfinished", "standing_json", "facts_state", "facts_since", "facts_json")
     await runner.upsert_nodes(ns, L_SOURCE_VERSION, [(row["id"], {**row, **dict.fromkeys(keys)}) for row in rows])
     bare = [(row["id"], {key: value for key, value in row.items() if key not in keys}) for row in rows]
     await runner.upsert_nodes(ns, L_SOURCE_VERSION, bare)
@@ -9370,7 +9398,8 @@ async def remove_source(
         return None
     current = _unreplaced(rows) or [row["id"] for row in rows]
     if resumes:
-        await runner.upsert_nodes(ns, L_SOURCE_VERSION, [(row["id"], {**row, "unfinished": True}) for row in rows])
+        marked = [(row["id"], {**finished(row), "unfinished": True}) for row in rows]
+        await runner.upsert_nodes(ns, L_SOURCE_VERSION, marked)
     stale = await source_targets(runner, ns, source_id)
     retired, warnings, marks, counted = await _supersede_source(
         runner, ns, source_id, None, current[-1], stale, at, known, erased=erased
