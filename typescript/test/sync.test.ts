@@ -12,6 +12,8 @@ import { currentVersions, storedSchema, syncedSources } from "../src/ops.js";
 import * as provenance from "../src/provenance.js";
 import { countStoreWrites, forEachStore, freshGraphs, type StoreSpec, storeCalls } from "./helpers.js";
 
+const EDITS = ["reworded", "same text", "two stops", "reverted"];
+
 const failing = vi.hoisted(() => ({ op: null as string | null }));
 
 vi.mock("../src/ops.js", async (original) => {
@@ -245,73 +247,70 @@ function suite(spec: StoreSpec): void {
     expect((await g.insert.waiting()).map((w) => w.source_id)).toEqual(["a.md"]);
   });
 
-  it.skipIf(spec.transactional).each(["reworded", "same text", "comes back", "two stops", "reverted"])(
-    "2347 keeps the same current facts when an edit cut off at any write runs again (%s)",
-    async (kind) => {
-      const schema = { relations: [{ type: "WORKS_AT", from: { max_count: 1 } }] };
-      type Edit = readonly [text: string, company?: string, stance?: "preference" | "disinterest"];
-      const put = async (g: SelfGraph, [text, company, stance = "preference"]: Edit, options = {}) => {
-        const names = ["ann", "tea", ...(company ? [company] : [])];
-        const works = { from_entity: "thing:ann", type: "WORKS_AT", to_entity: `thing:${company}` };
-        const drinks = { subject_entity: "thing:ann", stance, key: "drink", value_entity: "thing:tea" };
-        const facts = {
-          entities: names.map((name) => ({ type: "Thing", name })),
-          relations: company ? [works] : [],
-          preferences: company ? [drinks] : [],
-        };
-        await g.insert.text(text, { source_id: "a.md", facts, replace_source: true, ...options });
+  it.each(spec.transactional ? [] : EDITS)("2347 reruns a cut off edit (%s)", { timeout: 600_000 }, async (kind) => {
+    const schema = { relations: [{ type: "WORKS_AT", from: { max_count: 1 } }] };
+    type Edit = readonly [text: string, company?: string, stance?: "preference" | "disinterest"];
+    const put = async (g: SelfGraph, [text, company, stance = "preference"]: Edit, options = {}) => {
+      const names = ["ann", "tea", ...(company ? [company] : [])];
+      const works = { from_entity: "thing:ann", type: "WORKS_AT", to_entity: `thing:${company}` };
+      const drinks = { subject_entity: "thing:ann", stance, key: "drink", value_entity: "thing:tea" };
+      const facts = {
+        entities: names.map((name) => ({ type: "Thing", name })),
+        relations: company ? [works] : [],
+        preferences: company ? [drinks] : [],
       };
+      await g.insert.text(text, { source_id: "a.md", facts, replace_source: true, ...options });
+    };
 
-      const first: Edit = ["Ann is at Acme.", "acme"];
-      const again: Edit = ["Ann works at Acme.", "acme"];
-      const still: Edit = ["Ann still works at Acme.", "acme"];
-      const [edits, last, options]: [Edit[], Edit, object] = {
-        reworded: [[again], again, {}] as [Edit[], Edit, object],
-        "same text": [[first], first, { metadata: { page: 2 } }] as [Edit[], Edit, object],
-        "comes back": [[again], again, {}] as [Edit[], Edit, object],
-        "two stops": [[again, still], still, {}] as [Edit[], Edit, object],
-        reverted: [[["Ann works at Initech.", "initech"]], first, {}] as [Edit[], Edit, object],
-      }[kind]!;
+    const first: Edit = ["Ann is at Acme.", "acme"];
+    const again: Edit = ["Ann works at Acme.", "acme"];
+    const still: Edit = ["Ann still works at Acme.", "acme"];
+    const [edits, last, options]: [Edit[], Edit, object] = {
+      reworded: [[again], again, {}] as [Edit[], Edit, object],
+      "same text": [[first], first, { metadata: { page: 2 } }] as [Edit[], Edit, object],
+      "two stops": [[again, still], still, {}] as [Edit[], Edit, object],
+      reverted: [[["Ann works at Initech.", "initech"]], first, {}] as [Edit[], Edit, object],
+    }[kind]!;
 
-      const marks = async (g: SelfGraph) => {
-        const rows = await g.store.matchNodes(g.namespace, "SourceVersion", { equals: { source_id: "a.md" } });
-        return rows.filter((row) => row.unfinished || row.standing_json).length;
-      };
-      const outcome = async (stopped: Edit[], cut: number | null = null) => {
-        const g = open({ schema, contradiction: "supersede" });
-        await put(g, first);
-        await put(g, ["Ann is at Globex.", "globex", "disinterest"], { source_id: "b.md" });
-        if (kind === "comes back") await put(g, ["Ann is on leave."]);
-        let writes: string[] = [];
-        for (const edit of stopped) {
-          writes = await countStoreWrites(g, cut, async () => {
-            await put(g, edit, options).catch((exc: Error) => expect(exc.message).toContain("connection lost"));
-          });
-        }
-        const marked = (await marks(g)) > 0;
-        await put(g, last, options);
-        expect(await marks(g)).toBe(0);
-        const relations = (await g.relations.list()).items.map((r) => `${r.to_entity} ${r.source_count}`);
-        const stances = (await g.preferences.list("thing:ann")).items.map((p) => p.stance);
-        return { state: [relations, stances], writes, marked };
-      };
+    const marks = async (g: SelfGraph) => {
+      const rows = await g.store.matchNodes(g.namespace, "SourceVersion", { equals: { source_id: "a.md" } });
+      return rows.filter((row) => row.unfinished || row.standing_json).length;
+    };
+    const outcome = async (stopped: Edit[], dropped: boolean, cut: number | null = null) => {
+      const g = open({ schema, contradiction: "supersede" });
+      await put(g, first);
+      await put(g, ["Ann is at Globex.", "globex", "disinterest"], { source_id: "b.md" });
+      if (dropped) await put(g, ["Ann is on leave."]);
+      let writes: string[] = [];
+      for (const edit of stopped) {
+        writes = await countStoreWrites(g, cut, async () => {
+          await put(g, edit, options).catch((exc: Error) => expect(exc.message).toContain("connection lost"));
+        });
+      }
+      const marked = (await marks(g)) > 0;
+      await put(g, last, options);
+      expect(await marks(g)).toBe(0);
+      const relations = (await g.relations.list()).items.map((r) => `${r.to_entity} ${r.source_count}`);
+      const stances = (await g.preferences.list("thing:ann")).items.map((p) => p.stance);
+      return { state: [relations, stances], writes, marked };
+    };
 
-      const want = (await outcome([])).state;
-      expect(want[0]).toEqual([kind === "comes back" ? "thing:acme 1" : "thing:globex 1"]);
-      const { writes } = await outcome(edits);
+    for (const dropped of kind === "reworded" ? [true, false] : [false]) {
+      const want = (await outcome([], dropped)).state;
+      expect(want[0]).toEqual([dropped ? "thing:acme 1" : "thing:globex 1"]);
+      const { writes } = await outcome(edits, dropped);
       const failed: Record<number, string[][]> = {};
       let marked = 0;
       for (let cut = 0; cut < writes.length; cut++) {
-        const got = await outcome(edits, cut);
+        const got = await outcome(edits, dropped, cut);
         if (got.marked) marked += 1;
         if (!got.marked && kind === "reverted") continue;
         if (JSON.stringify(got.state) !== JSON.stringify(want)) failed[cut] = got.state;
       }
       expect(failed).toEqual({});
       expect(marked).toBeGreaterThan(4);
-    },
-    600_000,
-  );
+    }
+  });
 
   it("extracts and writes nothing on a second sync of the same text", async () => {
     const counter = countingExtractor();

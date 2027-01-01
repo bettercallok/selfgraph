@@ -1258,7 +1258,7 @@ def test_2238_a_stopped_save_without_facts_is_cleared_and_a_finished_one_is_kept
 
 
 @pytest.mark.skipif(not AUTO_COMMIT, reason="only an auto-commit store keeps the writes before a cut")
-@pytest.mark.parametrize("case", ["reworded", "same text", "comes back", "two stops", "reverted"])
+@pytest.mark.parametrize("case", ["reworded", "same text", "two stops", "reverted"])
 def test_2347_an_edit_cut_off_at_any_write_and_run_again_keeps_the_same_current_facts(case, monkeypatch):
     schema = {"relations": [{"type": "WORKS_AT", "from": {"max_count": 1}}]}
 
@@ -1282,11 +1282,11 @@ def test_2347_an_edit_cut_off_at_any_write_and_run_again_keeps_the_same_current_
     elif case == "reverted":
         edits, last = [("Ann works at Initech.", "initech")], first
 
-    def outcome(edits, cut=None):
+    def outcome(edits, cut=None, dropped=False):
         g = fresh_graph("edit-again", schema=schema, contradiction="supersede")
         put(g, *first)
         put(g, "Ann is at Globex.", "globex", "disinterest", "b.md")
-        if case == "comes back":
+        if dropped:
             put(g, "Ann is on leave.")
         writes = []
         for edit in edits:
@@ -1301,16 +1301,17 @@ def test_2347_an_edit_cut_off_at_any_write_and_run_again_keeps_the_same_current_
         stances = [p.stance for p in run(g.preferences.list("thing:ann")).items]
         return (relations, stances), writes, stopped
 
-    want, _, _ = outcome([])
-    assert want[0] == [("thing:acme" if case == "comes back" else "thing:globex", 1)]
-    _, writes, _ = outcome(edits)
-    marked, failed = 0, {}
-    for cut in range(len(writes)):
-        got, _, stopped = outcome(edits, cut)
-        marked += bool(stopped)
-        if got != want and (case != "reverted" or stopped):
-            failed[cut] = got
-    assert failed == {} and marked > 4
+    for dropped in (True, False) if case == "reworded" else (False,):
+        want, _, _ = outcome([], dropped=dropped)
+        assert want[0] == [("thing:acme" if dropped else "thing:globex", 1)]
+        _, writes, _ = outcome(edits, dropped=dropped)
+        marked, failed = 0, {}
+        for cut in range(len(writes)):
+            got, _, stopped = outcome(edits, cut, dropped)
+            marked += bool(stopped)
+            if got != want and (case != "reverted" or stopped):
+                failed[cut] = got
+        assert failed == {} and marked > 4
 
 
 async def _lost(*args, **kwargs):
