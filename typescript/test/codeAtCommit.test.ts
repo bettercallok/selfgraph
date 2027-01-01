@@ -144,6 +144,11 @@ function facts(text: string) {
 function git(repo: string, ...args: string[]): string {
   return execFileSync("git", ["-c", "user.email=dev@example.com", "-c", "user.name=dev", "-C", repo, ...args], {
     encoding: "utf8",
+    env: {
+      ...process.env,
+      GIT_AUTHOR_DATE: "2020-01-01T00:00:00Z",
+      GIT_COMMITTER_DATE: "2020-01-01T00:00:00Z",
+    },
   }).trim();
 }
 
