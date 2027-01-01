@@ -1258,7 +1258,7 @@ def test_2238_a_stopped_save_without_facts_is_cleared_and_a_finished_one_is_kept
 
 
 @pytest.mark.skipif(not AUTO_COMMIT, reason="only an auto-commit store keeps the writes before a cut")
-@pytest.mark.parametrize("case", ["reworded", "same text", "two stops", "reverted"])
+@pytest.mark.parametrize("case", ["reworded", "same text", "two stops", "reverted", "first text", "more facts"])
 def test_2347_an_edit_cut_off_at_any_write_and_run_again_keeps_the_same_current_facts(case, monkeypatch):
     schema = {"relations": [{"type": "WORKS_AT", "from": {"max_count": 1}}]}
 
@@ -1281,13 +1281,21 @@ def test_2347_an_edit_cut_off_at_any_write_and_run_again_keeps_the_same_current_
         edits.append(last := ("Ann still works at Acme.", "acme"))
     elif case == "reverted":
         edits, last = [("Ann works at Initech.", "initech")], first
+    elif case == "first text":
+        edits, last = [("Ann works at Initech.", "initech", "disinterest")], first
+    elif case == "more facts":
+        last = ("Ann is on leave.", "acme")
+        edits = [last]
 
     def outcome(edits, cut=None, dropped=False):
         g = fresh_graph("edit-again", schema=schema, contradiction="supersede")
         put(g, *first)
-        put(g, "Ann is at Globex.", "globex", "disinterest", "b.md")
-        if dropped:
+        if case != "first text":
+            put(g, "Ann is at Globex.", "globex", "disinterest", "b.md")
+        if dropped or case == "more facts":
             put(g, "Ann is on leave.")
+        if case == "more facts":
+            put(g, "Ann now works at Globex.", "globex", "disinterest", "b.md")
         writes = []
         for edit in edits:
             with cut_store_write(g, monkeypatch, cut) as calls, suppress(ConnectionError):
@@ -1296,14 +1304,18 @@ def test_2347_an_edit_cut_off_at_any_write_and_run_again_keeps_the_same_current_
         stopped = [row for row in run(_ops._version_nodes(g.store, g.namespace, "a.md")) if row.get("unfinished")]
         put(g, *last, **options)
         rows = run(_ops._version_nodes(g.store, g.namespace, "a.md"))
-        assert not [row for row in rows if row.get("unfinished") or row.get("standing_json")]
+        assert not [row for row in rows if row.get("unfinished") or row.get("retry_json")]
         relations = [(r.to_entity, r.source_count) for r in run(g.relations.list()).items]
         stances = [p.stance for p in run(g.preferences.list("thing:ann")).items]
         return (relations, stances), writes, stopped
 
     for dropped in (True, False) if case == "reworded" else (False,):
         want, _, _ = outcome([], dropped=dropped)
-        assert want[0] == [("thing:acme" if dropped else "thing:globex", 1)]
+        returns = dropped or case in ("first text", "more facts")
+        assert want == (
+            [("thing:acme" if returns else "thing:globex", 1)],
+            ["preference" if returns else "disinterest"],
+        )
         _, writes, _ = outcome(edits, dropped=dropped)
         marked, failed = 0, {}
         for cut in range(len(writes)):

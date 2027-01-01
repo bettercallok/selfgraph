@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from datetime import datetime
 from functools import partial
 from typing import Any
@@ -112,7 +112,7 @@ async def record_source(
     sizes: tuple[int, int] | None = None,
     version: str | None = None,
     unfinished: bool = False,
-    standing: Sequence[str] = (),
+    retry: _ops.SourceRetry | None = None,
     waits: bool = False,
     code_index: bool = False,
 ) -> tuple[str, list[Evidence], dict[str, Any]]:
@@ -131,8 +131,7 @@ async def record_source(
     @param sizes (tuple[int, int] | None): the chunk size and overlap from chunk_sizes, or None for the defaults.
     @param version (str | None): the version id from insert_version, or None for the one of the text.
     @param unfinished (bool): mark the version unfinished until link_version, so the next write finds a stopped one.
-    @param standing (Sequence[str]): the versions current before the write, stored with the unfinished mark so the next
-        write knows what the source stated before a stopped one.
+    @param retry (SourceRetry | None): the pre-write targets and attempts saved with the unfinished mark.
     @param waits (bool): the text is saved without its facts, so the version is marked waiting for them.
     @param code_index (bool): code.index writes the version, which is marked its own unless another insert wrote it too.
         Any other insert takes that mark off until the version is replaced or retired, so the index never replaces or
@@ -148,8 +147,8 @@ async def record_source(
     split = chunk_by(parsed_text, chunking, sizes)
     stored = await runner.get_node(ns, L_SOURCE_VERSION, sv)
     marks: dict[str, Any] = {k: True for k, held in (("incomplete", incomplete), ("unfinished", unfinished)) if held}
-    if unfinished:
-        marks["standing_json"] = json.dumps(list(standing))
+    if retry is not None:
+        marks["retry_json"] = json.dumps(retry, sort_keys=True)
     shared = stored is not None and stored.get("code_index") is False and stored.get("replaced_by") is None
     if code_index and not shared:
         marks["code_index"] = True
@@ -178,7 +177,7 @@ async def record_source(
     elif waits:
         stored = {**stored, **waiting, "extraction_fingerprint": None}
         await runner.upsert_node(ns, L_SOURCE_VERSION, sv, stored)
-    elif any(not stored.get(mark) for mark in marks):
+    elif any(stored.get(mark) != value for mark, value in marks.items()):
         await runner.upsert_node(ns, L_SOURCE_VERSION, sv, stored := {**stored, **marks})
 
     chunks = []
@@ -274,7 +273,7 @@ async def link_version(
             else {"extraction_fingerprint": fingerprint}
         ),
         **({"incomplete": None} if stored.get("incomplete") and not (incomplete or waits) else {}),
-        **({"unfinished": None, "standing_json": None} if stored.get("unfinished") and not waits else {}),
+        **({"unfinished": None, "retry_json": None} if stored.get("unfinished") and not waits else {}),
         **({} if fields in (None, applied_fields(stored)) else {"applied_json": json.dumps(fields, sort_keys=True)}),
     }
     if stored.get("facts_state") is not None and not waits:

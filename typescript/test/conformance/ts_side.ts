@@ -3927,12 +3927,13 @@ export async function cutDecisionDeletes(
 
 interface CutSourceRestoreState {
   current: string[];
+  stances: string[];
   globex_current: boolean;
   doc2_current: boolean;
 }
 
 /**
- * Run retire, replace_source, or a reworded older source with a failed write or restore, retry, and read the stored state back.
+ * Run a source change with a failed write or restore, retry, and read the stored state back.
  *
  * @param store (KuzuStore): the store.
  * @param ns (string): a fresh namespace.
@@ -3943,7 +3944,7 @@ interface CutSourceRestoreState {
 async function cutSourceRestoreCase(
   store: KuzuStore,
   ns: string,
-  mode: "retire" | "replace" | "reword",
+  mode: "retire" | "replace" | "reword" | "same-text" | "revert",
   cut: number | "restore" | null,
 ): Promise<[number, CutSourceRestoreState]> {
   const schema = {
@@ -3957,27 +3958,45 @@ async function cutSourceRestoreCase(
     ],
     relations: [{ from_entity: "person:ann", type: "WORKS_AT", to_entity: `company:${company.toLowerCase()}` }],
   });
+  const withTea = (company: string, stance: "preference" | "disinterest") => {
+    const facts = worksAt(company);
+    return {
+      ...facts,
+      entities: [...facts.entities, { type: "Company", name: "Tea" }],
+      preferences: [{ subject_entity: "person:ann", key: "drink", value_entity: "company:tea", stance }],
+    };
+  };
   const graph = new SelfGraph(store, { namespace: ns, schema, contradiction: "supersede" });
   await graph.initialize();
-  await graph.insert.text("Ann works at Acme.", {
-    source_id: "doc1",
-    event_time: "2020-01-01",
-    facts: worksAt("Acme"),
-  });
-  await graph.insert.text("Ann works at Globex.", {
-    source_id: "doc2",
-    event_time: "2024-01-01",
-    facts: worksAt("Globex"),
-  });
+  const empty = { entities: [], relations: [] };
+  const doc1 = { source_id: "doc1", replace_source: true } as const;
+  const doc2 = { source_id: "doc2", replace_source: true } as const;
+  if (mode === "revert") {
+    await graph.insert.text("Oslo", { ...doc1, facts: withTea("Acme", "preference") });
+  } else {
+    await graph.insert.text("Ann works at Acme.", {
+      source_id: "doc1",
+      event_time: "2020-01-01",
+      facts: worksAt("Acme"),
+    });
+    await graph.insert.text("Ann works at Globex.", {
+      source_id: "doc2",
+      event_time: "2024-01-01",
+      facts: worksAt("Globex"),
+    });
+  }
+  if (mode === "same-text") {
+    await graph.insert.text("On leave", { ...doc1, facts: empty });
+    await graph.insert.text("Ann is at Globex.", { ...doc2, facts: worksAt("Globex") });
+  }
   const acme = ids.relationId("person:ann", "WORKS_AT", "company:acme");
   const globex = ids.relationId("person:ann", "WORKS_AT", "company:globex");
   const act = async (): Promise<unknown> => {
     if (mode === "retire") return graph.sources.retire("doc2");
-    const [text, source_id, facts] =
-      mode === "reword"
-        ? ["Ann is at Acme.", "doc1", worksAt("Acme")]
-        : ["Ann moved on.", "doc2", { entities: [], relations: [] }];
-    return graph.insert.text(text as string, { source_id: source_id as string, replace_source: true, facts });
+    if (mode === "reword") return graph.insert.text("Ann is at Acme.", { ...doc1, facts: worksAt("Acme") });
+    if (mode === "same-text") return graph.insert.text("On leave", { ...doc1, facts: worksAt("Acme") });
+    if (mode === "revert") return graph.insert.text("Paris", { ...doc1, facts: withTea("Initech", "disinterest") });
+    return graph.insert.text("Ann moved on.", { ...doc2, facts: empty });
   };
   let writes = 0;
   if (cut === "restore") {
@@ -3999,20 +4018,25 @@ async function cutSourceRestoreCase(
   } else {
     writes = await cutRun(store, cut, act);
   }
-  await act();
-  const doc2 = await graph.sources.get("doc2");
+  if (mode === "revert") {
+    await graph.insert.text("Oslo", { ...doc1, facts: withTea("Acme", "preference") });
+  } else {
+    await act();
+  }
+  const other = await graph.sources.get("doc2");
   return [
     writes,
     {
       current: (await graph.relations.list()).items.map((r) => r.to_entity),
+      stances: (await graph.preferences.list("person:ann")).items.map((p) => p.stance),
       globex_current: (await graph.relations.get(globex)) !== null,
-      doc2_current: doc2 !== null && doc2.source_version !== null,
+      doc2_current: other !== null && other.source_version !== null,
     },
   ];
 }
 
 /**
- * Cut sources.retire, replace_source, and a reworded older source on restore and at every write, retry, and check the restored fact.
+ * Cut source changes on restore and at every write, then check the facts after retry.
  *
  * @param path (string): a fresh Kuzu database path.
  * @return (Promise<Record<string, { whole: CutSourceRestoreState; restore_ok: boolean; failed_cuts: number[] }>>): per mode, the clean state, whether failing createEdges on restore recovered, and any failing cuts.
@@ -4022,7 +4046,7 @@ export async function cutSourceRestore(
 ): Promise<Record<string, { whole: CutSourceRestoreState; restore_ok: boolean; failed_cuts: number[] }>> {
   const store = new KuzuStore(path);
   const out: Record<string, { whole: CutSourceRestoreState; restore_ok: boolean; failed_cuts: number[] }> = {};
-  for (const mode of ["retire", "replace", "reword"] as const) {
+  for (const mode of ["retire", "replace", "reword", "same-text", "revert"] as const) {
     const [writes, whole] = await cutSourceRestoreCase(store, `${mode}-clean`, mode, null);
     const [, restoreState] = await cutSourceRestoreCase(store, `${mode}-restore`, mode, "restore");
     const failed_cuts: number[] = [];

@@ -9842,12 +9842,12 @@ async def cut_decision_deletes():
 
 
 async def cut_source_restore_case(store, ns, mode, cut):
-    """Run retire, replace_source, or a reworded older source with a failed write or restore, retry, and read the
+    """Run a source change with a failed write or restore, retry, and read the
     stored state back.
 
     @param store (KuzuStore): the store.
     @param ns (str): a fresh namespace.
-    @param mode (str): "retire", "replace", or "reword".
+    @param mode (str): the source change to interrupt.
     @param cut (int | str | None): a write index, "restore" to fail create_edges on the restored edge, or None.
     @return (tuple[int, dict]): the number of store writes the first attempt made, and the state after retry.
     """
@@ -9862,10 +9862,27 @@ async def cut_source_restore_case(store, ns, mode, cut):
             "relations": [{"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:" + company.lower()}],
         }
 
+    def with_tea(company, stance):
+        facts = works_at(company)
+        facts["entities"].append({"type": "Company", "name": "Tea"})
+        facts["preferences"] = [
+            {"subject_entity": "person:ann", "key": "drink", "value_entity": "company:tea", "stance": stance}
+        ]
+        return facts
+
     graph = SelfGraph(store=store, namespace=ns, schema=schema, contradiction="supersede")
     await graph.initialize()
-    await graph.insert.text("Ann works at Acme.", source_id="doc1", event_time="2020-01-01", facts=works_at("Acme"))
-    await graph.insert.text("Ann works at Globex.", source_id="doc2", event_time="2024-01-01", facts=works_at("Globex"))
+    empty = {"entities": [], "relations": []}
+    if mode == "revert":
+        await graph.insert.text("Oslo", source_id="doc1", replace_source=True, facts=with_tea("Acme", "preference"))
+    else:
+        await graph.insert.text("Ann works at Acme.", source_id="doc1", event_time="2020-01-01", facts=works_at("Acme"))
+        await graph.insert.text(
+            "Ann works at Globex.", source_id="doc2", event_time="2024-01-01", facts=works_at("Globex")
+        )
+    if mode == "same-text":
+        await graph.insert.text("On leave", source_id="doc1", replace_source=True, facts=empty)
+        await graph.insert.text("Ann is at Globex.", source_id="doc2", replace_source=True, facts=works_at("Globex"))
     acme = ids.relation_id("person:ann", "WORKS_AT", "company:acme")
     globex = ids.relation_id("person:ann", "WORKS_AT", "company:globex")
 
@@ -9874,9 +9891,13 @@ async def cut_source_restore_case(store, ns, mode, cut):
             return graph.sources.retire("doc2")
         if mode == "reword":
             return graph.insert.text("Ann is at Acme.", source_id="doc1", replace_source=True, facts=works_at("Acme"))
-        return graph.insert.text(
-            "Ann moved on.", source_id="doc2", replace_source=True, facts={"entities": [], "relations": []}
-        )
+        if mode == "same-text":
+            return graph.insert.text("On leave", source_id="doc1", replace_source=True, facts=works_at("Acme"))
+        if mode == "revert":
+            return graph.insert.text(
+                "Paris", source_id="doc1", replace_source=True, facts=with_tea("Initech", "disinterest")
+            )
+        return graph.insert.text("Ann moved on.", source_id="doc2", replace_source=True, facts=empty)
 
     if cut == "restore":
         original = store.create_edges
@@ -9896,18 +9917,21 @@ async def cut_source_restore_case(store, ns, mode, cut):
         writes = 0
     else:
         writes = await cut_run(store, cut, act)
-    await act()
+    if mode == "revert":
+        await graph.insert.text("Oslo", source_id="doc1", replace_source=True, facts=with_tea("Acme", "preference"))
+    else:
+        await act()
     doc2 = await graph.sources.get("doc2")
     return writes, {
         "current": [r.to_entity for r in (await graph.relations.list()).items],
+        "stances": [p.stance for p in (await graph.preferences.list("person:ann")).items],
         "globex_current": await graph.relations.get(globex) is not None,
         "doc2_current": doc2 is not None and doc2.source_version is not None,
     }
 
 
 async def cut_source_restore():
-    """Cut sources.retire, replace_source, and a reworded older source on restore and at every write, retry, and check
-    the restored fact.
+    """Cut source changes on restore and at every write, then check the facts after retry.
 
     @return (dict): per mode, the clean state, whether failing create_edges on restore recovered, and any failing cuts.
     """
@@ -9915,7 +9939,7 @@ async def cut_source_restore():
 
     store = KuzuStore(os.path.join(tempfile.mkdtemp(prefix="sg-conf-cut-"), "g.kuzu"))
     out = {}
-    for mode in ("retire", "replace", "reword"):
+    for mode in ("retire", "replace", "reword", "same-text", "revert"):
         writes, whole = await cut_source_restore_case(store, f"{mode}-clean", mode, None)
         _, restore_state = await cut_source_restore_case(store, f"{mode}-restore", mode, "restore")
         cuts = [await cut_source_restore_case(store, f"{mode}-{cut}", mode, cut) for cut in range(writes)]

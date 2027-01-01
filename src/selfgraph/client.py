@@ -2340,11 +2340,8 @@ class SelfGraph:
             left = await _recount_stopped(tx, ns, replaced, prior, stopped)
             plain = restated and fingerprint is None and not (judged or caps or (resolution and resolution.changed))
             fresh = plain and not prior and await _ops.first_statement(tx, ns, replaced, resolved, warnings)
-            standing, stated = None, prior
-            if left and replaced:
-                standing = await _ops.standing_versions(tx, ns, replaced)
-                stated = await _ops.standing_targets(tx, ns, replaced, standing)
-            returned = set() if fresh else await _ops.returned_targets(tx, ns, replaced, stated, resolved)
+            retry = await _ops.source_retry(tx, ns, replaced, prior) if left and replaced else None
+            returned = set() if fresh else await _ops.returned_targets(tx, ns, replaced, prior, resolved, retry)
             added_to = None if replace_source else source_id
             returned |= await _resaved_targets(tx, ns, added_to, parsed_text, sizes, facts, resolved)
             tracked = left is not None and not waits
@@ -2399,7 +2396,7 @@ class SelfGraph:
                     sizes=sizes,
                     version=version,
                     unfinished=tracked,
-                    standing=had if standing is None else standing,
+                    retry=_ops.retry_attempt(tracked, retry, prior, version, resolved, created_at),
                     waits=waits,
                     code_index=stopped is not None,
                 )

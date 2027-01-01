@@ -9321,40 +9321,87 @@ export async function sourceTargets(
   );
 }
 
-/**
- * List the versions of a source that were current before a stopped write of it began: the ones its unfinished versions
- * recorded, or the current ones when none is unfinished.
- *
- * @param runner (Runner): the graph runner.
- * @param ns (string): the namespace.
- * @param sourceId (string): the source id.
- * @return (string[]): the version ids, empty when an unfinished version recorded none.
- */
-export async function standingVersions(runner: Runner, ns: string, sourceId: string): Promise<string[]> {
-  const unfinished = (await versionNodes(runner, ns, sourceId)).filter((row) => row.unfinished);
-  if (!unfinished.length) return currentVersions(runner, ns, sourceId);
-  return dedupList(unfinished.flatMap((row) => loadsStored<string[]>(row, "standing_json", [], "array")));
+export interface SourceRetry {
+  targets: string[];
+  attempts: Record<string, string[]>;
 }
 
 /**
- * List the ids some versions of a source have evidence on.
+ * Recover the pre-write targets and possible invalidators of a stopped replacement.
  *
- * @param runner (Runner): the graph runner.
- * @param ns (string): the namespace.
- * @param sourceId (string): the source id.
- * @param versions (readonly string[]): the source versions, from standingVersions.
- * @return (Set<string>): the evidence target ids.
+ * @param runner (Runner): graph runner.
+ * @param ns (string): namespace.
+ * @param sourceId (string): the replaced source.
+ * @param prior (ReadonlySet<string>): its targets if no unfinished mark was stored.
+ * @return (SourceRetry): the original targets and the possible invalidators by attempted write time.
  */
-export async function standingTargets(
+export async function sourceRetry(
   runner: Runner,
   ns: string,
   sourceId: string,
-  versions: readonly string[],
-): Promise<Set<string>> {
-  const targets = new Set<string>();
-  for (const version of versions)
-    for (const target of await versionTargets(runner, ns, sourceId, version)) targets.add(target);
-  return targets;
+  prior: ReadonlySet<string>,
+): Promise<SourceRetry> {
+  const unfinished = (await versionNodes(runner, ns, sourceId)).filter((row) => row.unfinished);
+  const saved = unfinished.map((row) => loadsStored<Partial<SourceRetry>>(row, "retry_json", {}, "object"));
+  return {
+    targets:
+      saved.find((entry) => entry.targets !== undefined)?.targets ??
+      (unfinished.length ? [] : [...prior].sort(comparePy)),
+    attempts: Object.assign({}, ...saved.map((entry) => entry.attempts)),
+  };
+}
+
+function statedEdgeIds(facts: ParsedExtraction): [string[], string[]] {
+  return [
+    facts.relations.map((r) => r.id || ids.relationId(r.from_entity, r.type, r.to_entity)),
+    facts.preferences.map((p) => p.id || ids.preferenceId(p.subject_entity, p.stance, p.key, p.value_entity)),
+  ];
+}
+
+/**
+ * Carry the original targets and record what this attempt can retire facts by.
+ *
+ * @param tracked (boolean): whether the attempt will be marked unfinished.
+ * @param retry (SourceRetry | null): the original targets and earlier attempts if retrying.
+ * @param prior (ReadonlySet<string>): the targets supported before a new replacement.
+ * @param version (string | null): the version written by this attempt.
+ * @param facts (ParsedExtraction): the resolved facts written by this attempt.
+ * @param at (Date): when the attempt writes.
+ * @return (SourceRetry | null): the next unfinished mark, if tracked.
+ */
+export function retryAttempt(
+  tracked: boolean,
+  retry: SourceRetry | null,
+  prior: ReadonlySet<string>,
+  version: string | null,
+  facts: ParsedExtraction,
+  at: Date,
+): SourceRetry | null {
+  if (!tracked || version === null) return null;
+  const possible = [...new Set([version, ...statedEdgeIds(facts).flat()])].sort(comparePy);
+  return {
+    targets: retry?.targets ?? [...prior].sort(comparePy),
+    attempts: { ...retry?.attempts, [toIso(at)!]: possible },
+  };
+}
+
+/** Find restated edges whose latest revision was retired by an earlier attempt of the replacement. */
+async function retiredInRetry(
+  runner: Runner,
+  ns: string,
+  ids: string[],
+  kind: "relation" | "preference",
+  attempts: SourceRetry["attempts"],
+): Promise<string[]> {
+  const found = await relationVersions(runner, ns, ids.sort(comparePy), kind);
+  const retired: string[] = [];
+  for (const [id, edges] of found) {
+    const props = newestEdge(edges)!.props;
+    if (!props.is_current && attempts[String(props.invalidated_known_at)]?.includes(String(props.invalidated_by))) {
+      retired.push(id);
+    }
+  }
+  return retired;
 }
 
 /**
@@ -9363,9 +9410,10 @@ export async function standingTargets(
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
  * @param sourceId (string | null): the source whose text is replaced, or null for none.
- * @param prior (ReadonlySet<string>): the ids the source's current versions support, from sourceTargets, or after a stopped write those it supported before that write, from standingTargets.
+ * @param prior (ReadonlySet<string>): the ids the source's current versions support, from sourceTargets.
  * @param facts (ParsedExtraction): the facts the source's new text states.
- * @return (Set<string>): the ids with evidence from the source that are not among those.
+ * @param retry (SourceRetry | null): the pre-write targets and attempted writes of a stopped replacement.
+ * @return (Set<string>): previously stated ids that were dropped or retired by a stopped attempt.
  */
 export async function returnedTargets(
   runner: Runner,
@@ -9373,14 +9421,32 @@ export async function returnedTargets(
   sourceId: string | null,
   prior: ReadonlySet<string>,
   facts: ParsedExtraction,
+  retry: SourceRetry | null = null,
 ): Promise<Set<string>> {
   if (sourceId === null) return new Set();
-  const stated = new Set([
-    ...facts.relations.map((r) => r.id || ids.relationId(r.from_entity, r.type, r.to_entity)),
-    ...facts.preferences.map((p) => p.id || ids.preferenceId(p.subject_entity, p.stance, p.key, p.value_entity)),
-  ]);
-  const dropped = [...stated].filter((id) => !prior.has(id)).sort(comparePy);
-  const rows = await nodesWhere(runner, ns, L_EVIDENCE, "target_id", dropped, { source_id: sourceId });
+  const [relations, preferences] = statedEdgeIds(facts);
+  const standing = retry === null ? prior : new Set(retry.targets);
+  const dropped = new Set([...relations, ...preferences].filter((id) => !standing.has(id)));
+  if (retry !== null && Object.keys(retry.attempts).length) {
+    const relationsRetired = await retiredInRetry(
+      runner,
+      ns,
+      relations.filter((id) => standing.has(id)),
+      "relation",
+      retry.attempts,
+    );
+    const preferencesRetired = await retiredInRetry(
+      runner,
+      ns,
+      preferences.filter((id) => standing.has(id)),
+      "preference",
+      retry.attempts,
+    );
+    for (const id of [...relationsRetired, ...preferencesRetired]) dropped.add(id);
+  }
+  const rows = await nodesWhere(runner, ns, L_EVIDENCE, "target_id", [...dropped].sort(comparePy), {
+    source_id: sourceId,
+  });
   return new Set(rows.map((row) => row.target_id as string));
 }
 
@@ -9467,7 +9533,7 @@ export function failedInPart(row: Props | null): boolean {
  * @param rows (Props[]): the version rows.
  */
 export async function clearMarks(runner: Runner, ns: string, rows: Props[]): Promise<void> {
-  const keys = ["incomplete", "unfinished", "standing_json", "facts_state", "facts_since", "facts_json"];
+  const keys = ["incomplete", "unfinished", "retry_json", "facts_state", "facts_since", "facts_json"];
   const write = (marked: (row: Props) => Props) =>
     runner.upsertNodes(
       ns,
@@ -9582,8 +9648,7 @@ const versionNodes = (runner: Runner, ns: string, sourceId: string): Promise<Pro
 export const retirable = (row: Props): boolean => (row.replaced_by ?? null) === null || Boolean(row.unfinished);
 
 /** Take the mark of a stopped write off a version row, unchanged without the mark. */
-export const finished = (row: Props): Props =>
-  row.unfinished ? { ...row, unfinished: null, standing_json: null } : row;
+export const finished = (row: Props): Props => (row.unfinished ? { ...row, unfinished: null, retry_json: null } : row);
 
 /** Keep the version ids no other version replaced, oldest first, by creation time and then id. */
 export const unreplaced = (rows: readonly Props[]): string[] =>

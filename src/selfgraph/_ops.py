@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache, partial
-from typing import Any, NamedTuple, TypeGuard, TypeVar, cast, get_args
+from typing import Any, NamedTuple, TypedDict, TypeGuard, TypeVar, cast, get_args
 
 from pydantic import BaseModel
 
@@ -8563,31 +8563,26 @@ async def source_targets(runner: GraphPrimitives, ns: str, source_id: str, only:
     return {row["target_id"] for row in rows if row.get("source_version") == only} - others
 
 
-async def standing_versions(runner: GraphPrimitives, ns: str, source_id: str) -> list[str]:
-    """List the versions of a source that were current before a stopped write of it began: the ones its unfinished
-    versions recorded, or the current ones when none is unfinished.
+class SourceRetry(TypedDict):
+    targets: list[str]
+    attempts: dict[str, list[str]]
+
+
+async def source_retry(runner: GraphPrimitives, ns: str, source_id: str, prior: set[str]) -> SourceRetry:
+    """Recover the pre-write targets and possible invalidators of a stopped replacement.
 
     @param runner (GraphPrimitives): graph runner.
     @param ns (str): namespace.
-    @param source_id (str): the source id.
-    @return (list[str]): the version ids, empty when an unfinished version recorded none.
+    @param source_id (str): the replaced source.
+    @param prior (set[str]): its targets if no unfinished mark was stored.
+    @return (SourceRetry): the original targets and the possible invalidators by attempted write time.
     """
     unfinished = [row for row in await _version_nodes(runner, ns, source_id) if row.get("unfinished")]
-    if not unfinished:
-        return await current_versions(runner, ns, source_id)
-    return _dedup_list(sv for row in unfinished for sv in _stored_json(row, "standing_json", [], list))
-
-
-async def standing_targets(runner: GraphPrimitives, ns: str, source_id: str, versions: Iterable[str]) -> set[str]:
-    """List the ids some versions of a source have evidence on.
-
-    @param runner (GraphPrimitives): graph runner.
-    @param ns (str): namespace.
-    @param source_id (str): the source id.
-    @param versions (Iterable[str]): the source versions, from standing_versions.
-    @return (set[str]): the evidence target ids.
-    """
-    return {target for sv in versions for target in await _version_targets(runner, ns, source_id, sv)}
+    saved = [_stored_json(row, "retry_json", {}, dict) for row in unfinished]
+    snapshots = [cast(SourceRetry, entry) for entry in saved if entry]
+    targets = snapshots[0]["targets"] if snapshots else [] if unfinished else sorted(prior)
+    attempts = {at: ids for entry in snapshots for at, ids in entry["attempts"].items()}
+    return {"targets": targets, "attempts": attempts}
 
 
 def relation_ids(relations: Iterable[RelationInput]) -> set[str]:
@@ -8598,25 +8593,73 @@ def relation_ids(relations: Iterable[RelationInput]) -> set[str]:
     return {r.id or _ids.relation_id(r.from_entity, r.type, r.to_entity) for r in relations}
 
 
+def _preference_ids(preferences: Iterable[PreferenceInput]) -> set[str]:
+    """List the stored ids of the resolved preferences. @return (set[str]): their ids."""
+    return {p.id or _ids.preference_id(p.subject_entity, p.stance, p.key, p.value_entity) for p in preferences}
+
+
+def retry_attempt(
+    tracked: bool, retry: SourceRetry | None, prior: set[str], version: str | None, facts: Extraction, at: datetime
+) -> SourceRetry | None:
+    """Carry the original targets and record what this attempt can retire facts by.
+
+    @param tracked (bool): whether the attempt will be marked unfinished.
+    @param retry (SourceRetry | None): the original targets and earlier attempts if retrying.
+    @param prior (set[str]): the targets supported before a new replacement.
+    @param version (str | None): the version written by this attempt.
+    @param facts (Extraction): the resolved facts written by this attempt.
+    @param at (datetime): when the attempt writes.
+    @return (SourceRetry | None): the next unfinished mark, if tracked.
+    """
+    if not tracked or version is None:
+        return None
+    targets, attempts = (sorted(prior), {}) if retry is None else (retry["targets"], retry["attempts"])
+    possible = sorted({version} | relation_ids(facts.relations) | _preference_ids(facts.preferences))
+    return {"targets": targets, "attempts": {**attempts, to_iso(at) or "": possible}}
+
+
+async def _retired_in_retry(
+    runner: GraphPrimitives, ns: str, ids: set[str], kind: str, attempts: dict[str, list[str]]
+) -> set[str]:
+    """Find restated edges whose latest revision was retired by an earlier attempt of the replacement."""
+    found = await _relation_versions(runner, ns, sorted(ids), kind)
+    props = (max(edges, key=_revision)["props"] for edges in found.values())
+    return {
+        row["id"]
+        for row in props
+        if not row["is_current"] and row.get("invalidated_by") in attempts.get(row.get("invalidated_known_at"), ())
+    }
+
+
 async def returned_targets(
-    runner: GraphPrimitives, ns: str, source_id: str | None, prior: Collection[str], facts: Extraction
+    runner: GraphPrimitives,
+    ns: str,
+    source_id: str | None,
+    prior: Collection[str],
+    facts: Extraction,
+    retry: SourceRetry | None = None,
 ) -> set[str]:
     """List the relations and preferences a source states again after its current versions stopped stating them.
 
     @param runner (GraphPrimitives): graph runner.
     @param ns (str): namespace.
     @param source_id (str | None): the source whose text is replaced, or None for none.
-    @param prior (Collection[str]): the ids the source's current versions support, from source_targets, or after a
-        stopped write those it supported before that write, from standing_targets.
+    @param prior (Collection[str]): the ids the source's current versions support, from source_targets.
     @param facts (Extraction): the facts the source's new text states.
-    @return (set[str]): the ids with evidence from the source that are not among those.
+    @param retry (SourceRetry | None): the pre-write targets and attempted writes of a stopped replacement.
+    @return (set[str]): previously stated ids that were dropped or retired by a stopped attempt.
     """
     if not source_id:
         return set()
-    stated = relation_ids(facts.relations)
-    stated |= {p.id or _ids.preference_id(p.subject_entity, p.stance, p.key, p.value_entity) for p in facts.preferences}
-    dropped = sorted(stated.difference(prior))
-    rows = await _nodes_where(runner, ns, L_EVIDENCE, "target_id", dropped, equals={"source_id": source_id})
+    relations, preferences = relation_ids(facts.relations), _preference_ids(facts.preferences)
+    standing = prior if retry is None else set(retry["targets"])
+    dropped = (relations | preferences).difference(standing)
+    if retry is not None and retry["attempts"]:
+        dropped |= await _retired_in_retry(runner, ns, relations.intersection(standing), "relation", retry["attempts"])
+        dropped |= await _retired_in_retry(
+            runner, ns, preferences.intersection(standing), "preference", retry["attempts"]
+        )
+    rows = await _nodes_where(runner, ns, L_EVIDENCE, "target_id", sorted(dropped), equals={"source_id": source_id})
     return {row["target_id"] for row in rows}
 
 
@@ -8688,7 +8731,7 @@ def retirable(row: Mapping[str, Any]) -> bool:
 
 def finished(row: dict) -> dict:
     """Take the mark of a stopped write off a version row. @return (dict): the row, unchanged without the mark."""
-    return {**row, "unfinished": None, "standing_json": None} if row.get("unfinished") else row
+    return {**row, "unfinished": None, "retry_json": None} if row.get("unfinished") else row
 
 
 def _unreplaced(rows: list[dict]) -> list[str]:
@@ -8779,7 +8822,7 @@ async def clear_marks(runner: GraphPrimitives, ns: str, rows: list[dict]) -> Non
     @param rows (list[dict]): the version rows.
     @return (None): nothing.
     """
-    keys = ("incomplete", "unfinished", "standing_json", "facts_state", "facts_since", "facts_json")
+    keys = ("incomplete", "unfinished", "retry_json", "facts_state", "facts_since", "facts_json")
     await runner.upsert_nodes(ns, L_SOURCE_VERSION, [(row["id"], {**row, **dict.fromkeys(keys)}) for row in rows])
     bare = [(row["id"], {key: value for key, value in row.items() if key not in keys}) for row in rows]
     await runner.upsert_nodes(ns, L_SOURCE_VERSION, bare)

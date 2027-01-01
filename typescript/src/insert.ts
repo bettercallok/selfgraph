@@ -751,7 +751,7 @@ async function finishSourceReplacement(
  * @param facts (ParsedExtraction): the resolved facts.
  * @param resolution (Resolution | null): the resolution the insert planned.
  * @param check ({ judged: boolean; caps: ReadonlyMap<string, unknown>; given: ParsedExtraction }): the contradiction check, which reads what the insert writes, and the facts as given.
- * @return (Promise<[Set<string>, boolean, Set<string>, boolean, string[] | null]>): the ids the source's current versions support, true for a source first stated by this insert, what ops.returnedTargets lists, whether to mark the version, and what ops.standingVersions lists after a stopped write, else null.
+ * @return (Promise<[Set<string>, boolean, Set<string>, boolean, ops.SourceRetry | null]>): the ids the source's current versions support, true for a source first stated by this insert, what ops.returnedTargets lists, whether to mark the version, and what ops.sourceRetry finds after a stopped write, else null.
  */
 async function sourceState(
   tx: GraphPrimitives,
@@ -760,7 +760,7 @@ async function sourceState(
   facts: ParsedExtraction,
   resolution: Resolution | null,
   check: { judged: boolean; caps: ReadonlyMap<string, unknown>; given: ParsedExtraction },
-): Promise<[Set<string>, boolean, Set<string>, boolean, string[] | null]> {
+): Promise<[Set<string>, boolean, Set<string>, boolean, ops.SourceRetry | null]> {
   const replaced = source.replace_source ? source.source_id : null;
   const prior = replaced === null ? new Set<string>() : await ops.sourceTargets(tx, ns, replaced);
   const stopped =
@@ -772,15 +772,14 @@ async function sourceState(
     if (await ops.firstStatement(tx, ns, replaced, facts, source.warnings))
       return [prior, true, new Set(), tracked, null];
   }
-  const standing = stopped && replaced !== null ? await ops.standingVersions(tx, ns, replaced) : null;
-  const stated = standing === null || replaced === null ? prior : await ops.standingTargets(tx, ns, replaced, standing);
-  const returned = await ops.returnedTargets(tx, ns, replaced, stated, facts);
+  const retry = stopped && replaced !== null ? await ops.sourceRetry(tx, ns, replaced, prior) : null;
+  const returned = await ops.returnedTargets(tx, ns, replaced, prior, facts, retry);
   const id = source.source_id;
   if (!source.replace_source && id !== null) {
     const version = await insertVersion(tx, ns, id, source.parsed_text, source.sizes ?? null, check.given, false);
     for (const resaved of await ops.resavedTargets(tx, ns, id, version, facts)) returned.add(resaved);
   }
-  return [prior, false, returned, tracked, standing];
+  return [prior, false, returned, tracked, retry];
 }
 
 /**
@@ -967,14 +966,7 @@ export class Insert {
       await ops.requireRelationIdentities(tx, ns, resolved.relations);
       await ops.requirePreferenceIdentities(tx, ns, resolved.preferences);
       const check = { judged, caps, given: facts };
-      const [prior, fresh, returned, tracked, standing] = await sourceState(
-        tx,
-        ns,
-        source,
-        resolved,
-        resolution,
-        check,
-      );
+      const [prior, fresh, returned, tracked, retry] = await sourceState(tx, ns, source, resolved, resolution, check);
       let judgment: ((at: Date) => Promise<InsertWarning[]>) | null = null;
       if (judged && llm !== null) {
         const planned = await ops.upsertRelations(
@@ -1014,7 +1006,7 @@ export class Insert {
           event_time: source.default_event_time,
           incomplete,
           unfinished: tracked,
-          standing: standing ?? had,
+          retry: ops.retryAttempt(tracked, retry, prior, version, resolved, createdAt),
           code_index: source.stopped !== undefined,
         });
       }

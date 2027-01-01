@@ -32,14 +32,15 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
   );
 
   it.skipIf(!live.get("kuzu"))(
-    "keeps the same current max_count relation when retire, replace_source, or a reworded source is retried after a failed write",
+    "keeps the same relations and preferences when a source change is interrupted",
     async () => {
       const result = await cutSourceRestore(tempKuzu("selfgraph-conf-cut-"));
       for (const [mode, run] of Object.entries(result)) {
         expect(run.whole).toEqual({
           current: [mode === "reword" ? "company:globex" : "company:acme"],
+          stances: mode === "revert" ? ["preference"] : [],
           globex_current: mode === "reword",
-          doc2_current: mode !== "retire",
+          doc2_current: mode !== "retire" && mode !== "revert",
         });
         expect(run.restore_ok).toBe(true);
         expect(run.failed_cuts).toEqual([]);
