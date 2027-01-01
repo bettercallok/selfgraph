@@ -8,7 +8,7 @@ import {
   type SyncResult,
   ValidationError,
 } from "../src/index.js";
-import { currentVersions, storedSchema, syncedSources } from "../src/ops.js";
+import { currentVersions, sourceTargets, storedSchema, syncedSources } from "../src/ops.js";
 import * as provenance from "../src/provenance.js";
 import { countStoreWrites, forEachStore, freshGraphs, type StoreSpec, storeCalls } from "./helpers.js";
 
@@ -291,20 +291,26 @@ function suite(spec: StoreSpec): void {
 
     const marks = async (g: SelfGraph) => {
       const rows = await g.store.matchNodes(g.namespace, "SourceVersion", { equals: { source_id: "a.md" } });
-      return rows.filter((row) => row.unfinished || row.retry_json).length;
+      return rows.filter((row) => row.unfinished || row.retry_json);
     };
     const outcome = async (stopped: Edit[], dropped: boolean, cut: number | null = null) => {
       const g = open({ schema, contradiction: "supersede" });
       await seedEdit(g, first, kind, dropped);
+      const prior = [...(await sourceTargets(g.store, g.namespace, "a.md"))].sort();
       let writes: string[] = [];
       for (const edit of stopped) {
         writes = await countStoreWrites(g, cut, async () => {
           await putEdit(g, edit, options).catch((exc: Error) => expect(exc.message).toContain("connection lost"));
         });
       }
-      const marked = (await marks(g)) > 0;
+      const pending = await marks(g);
+      for (const row of pending) {
+        expect(row.retry_json, `version ${row.id} did not save its retry snapshot`).toEqual(expect.any(String));
+        expect(JSON.parse(row.retry_json as string).targets).toEqual(prior);
+      }
+      const marked = pending.length > 0;
       await putEdit(g, last, options);
-      expect(await marks(g)).toBe(0);
+      expect(await marks(g)).toEqual([]);
       const relations = (await g.relations.list()).items.map((r) => `${r.to_entity} ${r.source_count}`);
       const stances = (await g.preferences.list("thing:ann")).items.map((p) => p.stance);
       return { state: [relations, stances], writes, marked };

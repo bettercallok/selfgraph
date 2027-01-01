@@ -1,6 +1,7 @@
 from contextlib import suppress
 from datetime import timedelta
 from itertools import count
+from json import loads
 
 import pytest
 from helpers import (
@@ -1296,12 +1297,16 @@ def test_2347_an_edit_cut_off_at_any_write_and_run_again_keeps_the_same_current_
             put(g, "Ann is on leave.")
         if case == "more facts":
             put(g, "Ann now works at Globex.", "globex", "disinterest", "b.md")
+        prior = sorted(run(_ops.source_targets(g.store, g.namespace, "a.md")))
         writes = []
         for edit in edits:
             with cut_store_write(g, monkeypatch, cut) as calls, suppress(ConnectionError):
                 put(g, *edit, **options)
             writes = calls
         stopped = [row for row in run(_ops._version_nodes(g.store, g.namespace, "a.md")) if row.get("unfinished")]
+        for row in stopped:
+            assert row.get("retry_json"), f"version {row['id']} did not save its retry snapshot"
+            assert loads(row["retry_json"])["targets"] == prior
         put(g, *last, **options)
         rows = run(_ops._version_nodes(g.store, g.namespace, "a.md"))
         assert not [row for row in rows if row.get("unfinished") or row.get("retry_json")]
