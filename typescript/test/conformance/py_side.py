@@ -41,7 +41,7 @@ from selfgraph import (
     neighbors_mermaid,
 )
 from selfgraph._cypher_guard import lexical_problem
-from selfgraph._diagram import subgraph_dot, subgraph_mermaid
+from selfgraph._diagram import graph_html, subgraph_dot, subgraph_mermaid
 from selfgraph._human import summary
 from selfgraph._install import (
     _merge_toml,
@@ -2888,7 +2888,7 @@ def sqlite_waiting(path):
     """
     conn = sqlite3.connect(path)
     try:
-        return [list(r) for r in conn.execute("SELECT ns, id FROM passage_chunks_v3_dirty ORDER BY ns, id")]
+        return [list(r) for r in conn.execute("SELECT ns, id FROM passage_chunks_v4_dirty ORDER BY ns, id")]
     finally:
         conn.close()
 
@@ -6461,7 +6461,7 @@ async def placeholders(graph):
 
 
 async def source_edits(graph):
-    """Edit and retire sources of an entity 18 sources state, and read its count and witness after each write.
+    """Erase, edit, and retire sources of an entity 19 sources state, and read its count and witness after each write.
 
     @param graph (SelfGraph): an open graph.
     @return (list): the stored count, and the count and evidence of each witness, after each write.
@@ -6472,10 +6472,11 @@ async def source_edits(graph):
         options = {"replace_source": True, **options}
         return graph.insert.text(f"T{i} {text}", source_id=f"n{i}", facts=facts, **options)
 
-    for i in range(18):
+    for i in range(19):
         await save(i)
     out = []
     for work in (
+        lambda: graph.sources.erase("n18"),
         lambda: save(1, "edited."),
         lambda: save(1),
         lambda: save(2, "alone.", ("Globex",)),
@@ -9873,7 +9874,23 @@ async def cut_source_restore_case(store, ns, mode, cut):
     graph = SelfGraph(store=store, namespace=ns, schema=schema, contradiction="supersede")
     await graph.initialize()
     empty = {"entities": [], "relations": []}
-    if mode == "revert":
+
+    def save(source, text, company, stance=None, at=None):
+        facts = works_at(company) if stance is None else with_tea(company, stance)
+        return graph.insert.text(text, source_id=source, replace_source=True, facts=facts, event_time=at)
+
+    if mode == "old-stance":
+        await save("doc1", "T1", "Initech", "disinterest")
+        await save("doc1", "T1", "Globex", "preference")
+    elif mode == "backfill":
+        await save("doc2", "y1", "Globex")
+        await save("doc1", "x1", "Acme", at="2024-01-01")
+        await save("doc1", "x2", "Initech")
+        await save("doc2", "y3", "Acme")
+    elif mode == "new-source":
+        await save("doc2", "b1", "Globex")
+        await save("doc3", "c1", "Acme")
+    elif mode == "revert":
         await graph.insert.text("Oslo", source_id="doc1", replace_source=True, facts=with_tea("Acme", "preference"))
     else:
         await graph.insert.text("Ann works at Acme.", source_id="doc1", event_time="2020-01-01", facts=works_at("Acme"))
@@ -9887,6 +9904,12 @@ async def cut_source_restore_case(store, ns, mode, cut):
     globex = ids.relation_id("person:ann", "WORKS_AT", "company:globex")
 
     def act():
+        if mode == "old-stance":
+            return save("doc1", "T2", "Acme", "disinterest")
+        if mode == "backfill":
+            return save("doc1", "x9", "Initech", at="2024-06-01")
+        if mode == "new-source":
+            return save("doc1", "a1", "Globex")
         if mode == "retire":
             return graph.sources.retire("doc2")
         if mode == "reword":
@@ -9917,7 +9940,9 @@ async def cut_source_restore_case(store, ns, mode, cut):
         writes = 0
     else:
         writes = await cut_run(store, cut, act)
-    if mode == "revert":
+    if mode == "backfill":
+        await save("doc1", "x2", "Initech")
+    elif mode == "revert":
         await graph.insert.text("Oslo", source_id="doc1", replace_source=True, facts=with_tea("Acme", "preference"))
     else:
         await act()
@@ -9939,7 +9964,7 @@ async def cut_source_restore():
 
     store = KuzuStore(os.path.join(tempfile.mkdtemp(prefix="sg-conf-cut-"), "g.kuzu"))
     out = {}
-    for mode in ("retire", "replace", "reword", "same-text", "revert"):
+    for mode in ("retire", "replace", "reword", "same-text", "revert", "old-stance", "backfill", "new-source"):
         writes, whole = await cut_source_restore_case(store, f"{mode}-clean", mode, None)
         _, restore_state = await cut_source_restore_case(store, f"{mode}-restore", mode, "restore")
         cuts = [await cut_source_restore_case(store, f"{mode}-{cut}", mode, cut) for cut in range(writes)]
@@ -10126,6 +10151,7 @@ async def determinism():
             "context": context,
             "subgraph_mermaid": subgraph_mermaid(retrieved.subgraph),
             "subgraph_dot": subgraph_dot(retrieved.subgraph),
+            "graph_html": graph_html({"entities": [], "relations": [], "preferences": [], "decisions": []}),
             "embedding_seeds": [[seed.id, seed.score] for seed in scores],
             "embedding_texts": embedder.texts,
             "provider": await provider_capabilities(graph.store),

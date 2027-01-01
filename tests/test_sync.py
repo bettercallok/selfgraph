@@ -1259,20 +1259,35 @@ def test_2238_a_stopped_save_without_facts_is_cleared_and_a_finished_one_is_kept
 
 
 @pytest.mark.skipif(not AUTO_COMMIT, reason="only an auto-commit store keeps the writes before a cut")
-@pytest.mark.parametrize("case", ["reworded", "same text", "two stops", "reverted", "first text", "more facts"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "reworded",
+        "same text",
+        "two stops",
+        "reverted",
+        "first text",
+        "more facts",
+        "old stance",
+        "backfill",
+        "new source",
+    ],
+)
 def test_2347_an_edit_cut_off_at_any_write_and_run_again_keeps_the_same_current_facts(case, monkeypatch):
     schema = {"relations": [{"type": "WORKS_AT", "from": {"max_count": 1}}]}
 
-    def put(g, text, company=None, stance="preference", source_id="a.md", **options):
+    def put(g, text, company=None, stance="preference", source_id="a.md", event_time=None, **options):
         names = ["ann", "tea", *([company] if company else [])]
         works = {"from_entity": "thing:ann", "type": "WORKS_AT", "to_entity": f"thing:{company}"}
         drinks = {"subject_entity": "thing:ann", "stance": stance, "key": "drink", "value_entity": "thing:tea"}
         facts = {
             "entities": [{"type": "Thing", "name": name} for name in names],
             "relations": [works] if company else [],
-            "preferences": [drinks] if company else [],
+            "preferences": [drinks] if company and stance else [],
         }
-        run(g.insert.text(text, source_id=source_id, facts=facts, replace_source=True, **options))
+        run(
+            g.insert.text(text, source_id=source_id, facts=facts, replace_source=True, event_time=event_time, **options)
+        )
 
     first, again = ("Ann is at Acme.", "acme"), ("Ann works at Acme.", "acme")
     edits, last, options = [again], again, {}
@@ -1288,8 +1303,28 @@ def test_2347_an_edit_cut_off_at_any_write_and_run_again_keeps_the_same_current_
         last = ("Ann is on leave.", "acme")
         edits = [last]
 
-    def outcome(edits, cut=None, dropped=False):
-        g = fresh_graph("edit-again", schema=schema, contradiction="supersede")
+    new_cases = {
+        "old stance": ([("T1", "initech", "disinterest"), ("T1", "globex")], ("T2", "acme", "disinterest")),
+        "backfill": (
+            [
+                ("y1", "globex", None, "b.md"),
+                ("x1", "acme", None, "a.md", "2024-01-01"),
+                ("x2", "initech", None),
+                ("y3", "acme", None, "b.md"),
+            ],
+            ("x2", "initech", None),
+        ),
+        "new source": ([("b1", "globex", None, "b.md"), ("c1", "acme", None, "c.md")], ("a1", "globex", None)),
+    }
+    if case in new_cases:
+        seed, last = new_cases[case]
+        edits = [("x9", "initech", None, "a.md", "2024-06-01")] if case == "backfill" else [last]
+
+    def setup(g, dropped):
+        if case in new_cases:
+            for step in seed:
+                put(g, *step)
+            return
         put(g, *first)
         if case != "first text":
             put(g, "Ann is at Globex.", "globex", "disinterest", "b.md")
@@ -1297,6 +1332,10 @@ def test_2347_an_edit_cut_off_at_any_write_and_run_again_keeps_the_same_current_
             put(g, "Ann is on leave.")
         if case == "more facts":
             put(g, "Ann now works at Globex.", "globex", "disinterest", "b.md")
+
+    def outcome(edits, cut=None, dropped=False):
+        g = fresh_graph("edit-again", schema=schema, contradiction="supersede")
+        setup(g, dropped)
         prior = sorted(run(_ops.source_targets(g.store, g.namespace, "a.md")))
         writes = []
         for edit in edits:
@@ -1317,9 +1356,13 @@ def test_2347_an_edit_cut_off_at_any_write_and_run_again_keeps_the_same_current_
     for dropped in (True, False) if case == "reworded" else (False,):
         want, _, _ = outcome([], dropped=dropped)
         returns = dropped or case in ("first text", "more facts")
-        assert want == (
-            [("thing:acme" if returns else "thing:globex", 1)],
-            ["preference" if returns else "disinterest"],
+        expected = {
+            "old stance": ([("thing:acme", 1)], ["disinterest"]),
+            "backfill": ([("thing:initech", 1)], []),
+            "new source": ([("thing:acme", 1)], []),
+        }
+        assert want == expected.get(
+            case, ([("thing:acme" if returns else "thing:globex", 1)], ["preference" if returns else "disinterest"])
         )
         _, writes, _ = outcome(edits, dropped=dropped)
         marked, failed = 0, {}
@@ -1333,3 +1376,44 @@ def test_2347_an_edit_cut_off_at_any_write_and_run_again_keeps_the_same_current_
 
 async def _lost(*args, **kwargs):
     raise ConnectionError("connection lost")
+
+
+def test_only_a_stored_source_reads_all_evidence_to_drop_an_alias():
+    def ann(*aliases):
+        return {"entities": [{"type": "Person", "name": "Ann", "aliases": list(aliases)}]}
+
+    if AUTO_COMMIT:
+        g = fresh_graph("sync-stopped")
+        run(g.insert.text("one", source_id="a", facts=ann(), replace_source=True))
+        real = g.store.upsert_nodes
+
+        async def stops(ns, label, *args, **options):
+            if label == "Evidence":
+                raise RuntimeError("stopped")
+            return await real(ns, label, *args, **options)
+
+        g.store.upsert_nodes = stops
+        with pytest.raises(RuntimeError, match="stopped"):
+            run(g.insert.text("two", source_id="a", facts=ann("Annie"), replace_source=True))
+        g.store.upsert_nodes = real
+        run(g.insert.text("three", source_id="a", facts=ann(), replace_source=True))
+        assert run(g.entities.get("person:ann")).aliases == []
+
+    read = []
+    for size in (40, 80):
+        g = fresh_graph("sync-many", extraction="regex")
+        texts = {f"{i}.md": f"Yesterday Alice Smith met {('Acme Corp', 'Acme-Corp')[i % 2]}." for i in range(size)}
+        run(g.insert.sync(texts))
+        assert run(g.entities.get("thing:acme-corp")).aliases == ["Acme-Corp"]
+        real, rows = g.store.match_nodes, []
+
+        async def seen(ns, label, real=real, rows=rows, **options):
+            found = await real(ns, label, **options)
+            rows.extend(found if label == "Evidence" else [])
+            return found
+
+        g.store.match_nodes = seen
+        added = run(g.insert.sync({"new.md": "Today Alice Smith met Acme Corp and Bob Jones."}))
+        assert statuses(added) == {"new.md": "added"}
+        read.append(len(rows))
+    assert read[0] == read[1]

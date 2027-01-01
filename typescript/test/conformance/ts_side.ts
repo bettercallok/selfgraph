@@ -28,7 +28,7 @@ import { LANGUAGES, languageFor, tables } from "../../src/code/languages.js";
 import { available, parseFile } from "../../src/code/parse.js";
 import { checkedSource, remoteName } from "../../src/code/remote.js";
 import { resolve } from "../../src/code/resolve.js";
-import { subgraphDot, subgraphMermaid } from "../../src/diagram.js";
+import { graphHtml, subgraphDot, subgraphMermaid } from "../../src/diagram.js";
 import { diffTimeline } from "../../src/diff.js";
 import {
   connectionReason,
@@ -3551,7 +3551,7 @@ export async function sqliteTurn(g: SelfGraph, [op, source, text, queries]: Turn
 function sqliteWaiting(path: string): unknown[] {
   const sqlite = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
   const db = new sqlite.DatabaseSync(path);
-  const rows = db.prepare("SELECT ns, id FROM passage_chunks_v3_dirty ORDER BY ns, id").all();
+  const rows = db.prepare("SELECT ns, id FROM passage_chunks_v4_dirty ORDER BY ns, id").all();
   db.close();
   return rows.map((r) => [r.ns, r.id]);
 }
@@ -3566,9 +3566,9 @@ export function sqliteIndex(path: string): unknown[] {
   const sqlite = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
   const db = new sqlite.DatabaseSync(path);
   const out = [
-    "SELECT c.*, o.words, o.stems FROM passage_chunks_v3 c JOIN passage_orders_v3 o ON o.chunk = c.no ORDER BY c.no",
-    "SELECT * FROM passage_words_v3 ORDER BY part, word, chunk",
-    "SELECT * FROM passage_vocabulary_v3 ORDER BY no",
+    "SELECT c.*, o.words, o.stems FROM passage_chunks_v4 c JOIN passage_orders_v4 o ON o.chunk = c.no ORDER BY c.no",
+    "SELECT * FROM passage_words_v4 ORDER BY part, word, chunk",
+    "SELECT * FROM passage_vocabulary_v4 ORDER BY no",
   ].map((sql) => db.prepare(sql).all());
   db.close();
   return out;
@@ -3932,19 +3932,31 @@ interface CutSourceRestoreState {
   doc2_current: boolean;
 }
 
+const SOURCE_CUT_MODES = [
+  "retire",
+  "replace",
+  "reword",
+  "same-text",
+  "revert",
+  "old-stance",
+  "backfill",
+  "new-source",
+] as const;
+type SourceCutMode = (typeof SOURCE_CUT_MODES)[number];
+
 /**
  * Run a source change with a failed write or restore, retry, and read the stored state back.
  *
  * @param store (KuzuStore): the store.
  * @param ns (string): a fresh namespace.
- * @param mode ("retire" | "replace" | "reword"): the source operation under test.
+ * @param mode (SourceCutMode): the source operation under test.
  * @param cut (number | "restore" | null): a write index, "restore" to fail createEdges on the restored edge, or null.
  * @return (Promise<[number, CutSourceRestoreState]>): the number of store writes the first attempt made, and the state after retry.
  */
 async function cutSourceRestoreCase(
   store: KuzuStore,
   ns: string,
-  mode: "retire" | "replace" | "reword" | "same-text" | "revert",
+  mode: SourceCutMode,
   cut: number | "restore" | null,
 ): Promise<[number, CutSourceRestoreState]> {
   const schema = {
@@ -3971,7 +3983,25 @@ async function cutSourceRestoreCase(
   const empty = { entities: [], relations: [] };
   const doc1 = { source_id: "doc1", replace_source: true } as const;
   const doc2 = { source_id: "doc2", replace_source: true } as const;
-  if (mode === "revert") {
+  const save = (source_id: string, text: string, company: string, stance?: "preference" | "disinterest", at?: string) =>
+    graph.insert.text(text, {
+      source_id,
+      replace_source: true,
+      facts: stance === undefined ? worksAt(company) : withTea(company, stance),
+      event_time: at ?? null,
+    });
+  if (mode === "old-stance") {
+    await save("doc1", "T1", "Initech", "disinterest");
+    await save("doc1", "T1", "Globex", "preference");
+  } else if (mode === "backfill") {
+    await save("doc2", "y1", "Globex");
+    await save("doc1", "x1", "Acme", undefined, "2024-01-01");
+    await save("doc1", "x2", "Initech");
+    await save("doc2", "y3", "Acme");
+  } else if (mode === "new-source") {
+    await save("doc2", "b1", "Globex");
+    await save("doc3", "c1", "Acme");
+  } else if (mode === "revert") {
     await graph.insert.text("Oslo", { ...doc1, facts: withTea("Acme", "preference") });
   } else {
     await graph.insert.text("Ann works at Acme.", {
@@ -3992,6 +4022,9 @@ async function cutSourceRestoreCase(
   const acme = ids.relationId("person:ann", "WORKS_AT", "company:acme");
   const globex = ids.relationId("person:ann", "WORKS_AT", "company:globex");
   const act = async (): Promise<unknown> => {
+    if (mode === "old-stance") return save("doc1", "T2", "Acme", "disinterest");
+    if (mode === "backfill") return save("doc1", "x9", "Initech", undefined, "2024-06-01");
+    if (mode === "new-source") return save("doc1", "a1", "Globex");
     if (mode === "retire") return graph.sources.retire("doc2");
     if (mode === "reword") return graph.insert.text("Ann is at Acme.", { ...doc1, facts: worksAt("Acme") });
     if (mode === "same-text") return graph.insert.text("On leave", { ...doc1, facts: worksAt("Acme") });
@@ -4018,7 +4051,9 @@ async function cutSourceRestoreCase(
   } else {
     writes = await cutRun(store, cut, act);
   }
-  if (mode === "revert") {
+  if (mode === "backfill") {
+    await save("doc1", "x2", "Initech");
+  } else if (mode === "revert") {
     await graph.insert.text("Oslo", { ...doc1, facts: withTea("Acme", "preference") });
   } else {
     await act();
@@ -4046,7 +4081,7 @@ export async function cutSourceRestore(
 ): Promise<Record<string, { whole: CutSourceRestoreState; restore_ok: boolean; failed_cuts: number[] }>> {
   const store = new KuzuStore(path);
   const out: Record<string, { whole: CutSourceRestoreState; restore_ok: boolean; failed_cuts: number[] }> = {};
-  for (const mode of ["retire", "replace", "reword", "same-text", "revert"] as const) {
+  for (const mode of SOURCE_CUT_MODES) {
     const [writes, whole] = await cutSourceRestoreCase(store, `${mode}-clean`, mode, null);
     const [, restoreState] = await cutSourceRestoreCase(store, `${mode}-restore`, mode, "restore");
     const failed_cuts: number[] = [];
@@ -10102,9 +10137,10 @@ export async function sourceEdits(graph: SelfGraph): Promise<unknown[]> {
     const facts = { entities: [{ type: "Company", name }] };
     return graph.insert.text(`T${i} ${text}`, { source_id: `n${i}`, facts, replace_source: true, ...options });
   };
-  for (let i = 0; i < 18; i++) await save(i);
+  for (let i = 0; i < 19; i++) await save(i);
   const out: unknown[] = [];
   for (const work of [
+    () => graph.sources.erase("n18"),
     () => save(1, "edited."),
     () => save(1),
     () => save(2, "alone.", "Globex"),
@@ -11064,6 +11100,7 @@ export async function determinism(): Promise<object> {
     context,
     subgraph_mermaid: subgraphMermaid(retrieved.subgraph),
     subgraph_dot: subgraphDot(retrieved.subgraph),
+    graph_html: graphHtml({ entities: [], relations: [], preferences: [], decisions: [] }),
     embedding_seeds: scores.map((seed) => [seed.id, seed.score]),
     embedding_texts,
     provider: await providerCapabilities(graph.store),

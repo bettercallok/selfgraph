@@ -12,22 +12,63 @@ import { currentVersions, sourceTargets, storedSchema, syncedSources } from "../
 import * as provenance from "../src/provenance.js";
 import { countStoreWrites, forEachStore, freshGraphs, type StoreSpec, storeCalls } from "./helpers.js";
 
-const EDITS = ["reworded", "same text", "two stops", "reverted", "first text", "more facts"];
+const EDITS = [
+  "reworded",
+  "same text",
+  "two stops",
+  "reverted",
+  "first text",
+  "more facts",
+  "old stance",
+  "backfill",
+  "new source",
+];
 
-type Edit = readonly [text: string, company?: string, stance?: "preference" | "disinterest"];
-const putEdit = async (g: SelfGraph, [text, company, stance = "preference"]: Edit, options = {}) => {
+type Edit = readonly [
+  text: string,
+  company?: string,
+  stance?: "preference" | "disinterest" | null,
+  sourceId?: string,
+  at?: string,
+];
+const putEdit = async (
+  g: SelfGraph,
+  [text, company, stance = "preference", source_id = "a.md", event_time]: Edit,
+  options = {},
+) => {
   const names = ["ann", "tea", ...(company ? [company] : [])];
   const works = { from_entity: "thing:ann", type: "WORKS_AT", to_entity: `thing:${company}` };
   const drinks = { subject_entity: "thing:ann", stance, key: "drink", value_entity: "thing:tea" };
   const facts = {
     entities: names.map((name) => ({ type: "Thing", name })),
     relations: company ? [works] : [],
-    preferences: company ? [drinks] : [],
+    preferences: company && stance !== null ? [{ ...drinks, stance }] : [],
   };
-  await g.insert.text(text, { source_id: "a.md", facts, replace_source: true, ...options });
+  await g.insert.text(text, { source_id, event_time: event_time ?? null, facts, replace_source: true, ...options });
 };
 
+const seeds: Record<string, Edit[]> = {
+  "old stance": [
+    ["T1", "initech", "disinterest"],
+    ["T1", "globex"],
+  ],
+  backfill: [
+    ["y1", "globex", null, "b.md"],
+    ["x1", "acme", null, "a.md", "2024-01-01"],
+    ["x2", "initech", null],
+    ["y3", "acme", null, "b.md"],
+  ],
+  "new source": [
+    ["b1", "globex", null, "b.md"],
+    ["c1", "acme", null, "c.md"],
+  ],
+};
 const seedEdit = async (g: SelfGraph, first: Edit, kind: string, dropped: boolean) => {
+  const setup = seeds[kind];
+  if (setup) {
+    for (const edit of setup) await putEdit(g, edit);
+    return;
+  }
   await putEdit(g, first);
   if (kind !== "first text") {
     await putEdit(g, ["Ann is at Globex.", "globex", "disinterest"], { source_id: "b.md" });
@@ -286,6 +327,9 @@ function suite(spec: StoreSpec): void {
       reverted: [[["Ann works at Initech.", "initech"]], first, {}],
       "first text": [[changed], first, {}],
       "more facts": [[more], more, {}],
+      "old stance": [[["T2", "acme", "disinterest"]], ["T2", "acme", "disinterest"], {}],
+      backfill: [[["x9", "initech", null, "a.md", "2024-06-01"]], ["x2", "initech", null], {}],
+      "new source": [[["a1", "globex", null]], ["a1", "globex", null], {}],
     };
     const [edits, last, options] = cases[kind]!;
 
@@ -319,7 +363,14 @@ function suite(spec: StoreSpec): void {
     for (const dropped of kind === "reworded" ? [true, false] : [false]) {
       const want = (await outcome([], dropped)).state;
       const returns = dropped || kind === "first text" || kind === "more facts";
-      expect(want).toEqual([[returns ? "thing:acme 1" : "thing:globex 1"], [returns ? "preference" : "disinterest"]]);
+      const expected: Record<string, string[][]> = {
+        "old stance": [["thing:acme 1"], ["disinterest"]],
+        backfill: [["thing:initech 1"], []],
+        "new source": [["thing:acme 1"], []],
+      };
+      expect(want).toEqual(
+        expected[kind] ?? [[returns ? "thing:acme 1" : "thing:globex 1"], [returns ? "preference" : "disinterest"]],
+      );
       const { writes } = await outcome(edits, dropped);
       const failed: Record<number, string[][]> = {};
       let marked = 0;
@@ -1463,6 +1514,47 @@ function suite(spec: StoreSpec): void {
     expect([statuses(synced), counter.calls]).toEqual([{ "a.md": "unchanged" }, calls]);
     const chunks = await g.store.childNodes(g.namespace, "SourceVersion", first.source_version!, "HAS_CHUNK", "Chunk");
     expect(chunks.map((c) => [c.text, lf.slice(c.start_offset as number, c.end_offset as number)])).toEqual([[lf, lf]]);
+  });
+
+  it("reads all evidence to drop an alias only for a stored source", async () => {
+    const ann = (...aliases: string[]) => ({ entities: [{ type: "Person", name: "Ann", aliases }] });
+    if (!spec.transactional) {
+      const left = open();
+      const save = (text: string, facts: ReturnType<typeof ann>) =>
+        left.insert.text(text, { source_id: "a", facts, replace_source: true });
+      await save("one", ann());
+      const real = left.store.upsertNodes.bind(left.store);
+      left.store.upsertNodes = async (ns, label, ...rest) => {
+        if (label === "Evidence") throw new Error("stopped");
+        return real(ns, label, ...rest);
+      };
+      await expect(save("two", ann("Annie"))).rejects.toThrow("stopped");
+      left.store.upsertNodes = real;
+      await save("three", ann());
+      expect((await left.entities.get("person:ann"))?.aliases).toEqual([]);
+    }
+
+    const read: number[] = [];
+    for (const size of [40, 80]) {
+      const g = open({ extraction: "regex" });
+      const texts = Array.from({ length: size }, (_, i) => [
+        `${i}.md`,
+        `Yesterday Alice Smith met ${i % 2 ? "Acme-Corp" : "Acme Corp"}.`,
+      ]);
+      await g.insert.sync(Object.fromEntries(texts));
+      expect((await g.entities.get("thing:acme-corp"))?.aliases).toEqual(["Acme-Corp"]);
+      const real = g.store.matchNodes.bind(g.store);
+      let rows = 0;
+      g.store.matchNodes = async (ns, label, options) => {
+        const found = await real(ns, label, options);
+        if (label === "Evidence") rows += found.length;
+        return found;
+      };
+      const added = await g.insert.sync({ "new.md": "Today Alice Smith met Acme Corp and Bob Jones." });
+      expect(statuses(added)).toEqual({ "new.md": "added" });
+      read.push(rows);
+    }
+    expect(read[0]).toBe(read[1]);
   });
 }
 

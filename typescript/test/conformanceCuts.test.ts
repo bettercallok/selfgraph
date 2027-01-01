@@ -35,18 +35,20 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
     "keeps the same relations and preferences when a source change is interrupted",
     async () => {
       const result = await cutSourceRestore(tempKuzu("selfgraph-conf-cut-"));
+      const company: Record<string, string> = { reword: "globex", backfill: "initech" };
+      const stances: Record<string, string[]> = { revert: ["preference"], "old-stance": ["disinterest"] };
       for (const [mode, run] of Object.entries(result)) {
         expect(run.whole).toEqual({
-          current: [mode === "reword" ? "company:globex" : "company:acme"],
-          stances: mode === "revert" ? ["preference"] : [],
+          current: [`company:${company[mode] ?? "acme"}`],
+          stances: stances[mode] ?? [],
           globex_current: mode === "reword",
-          doc2_current: mode !== "retire" && mode !== "revert",
+          doc2_current: !["retire", "revert", "old-stance"].includes(mode),
         });
         expect(run.restore_ok).toBe(true);
         expect(run.failed_cuts).toEqual([]);
       }
       expect(py("kuzu_cut_source_restore", "-", "-")).toEqual(result);
     },
-    180_000,
+    300_000,
   );
 });
