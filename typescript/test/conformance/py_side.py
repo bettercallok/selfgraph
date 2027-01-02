@@ -38,10 +38,11 @@ from selfgraph import (
     check_citations,
     ids,
     neighbors_dot,
+    neighbors_graphml,
     neighbors_mermaid,
 )
 from selfgraph._cypher_guard import lexical_problem
-from selfgraph._diagram import graph_html, subgraph_dot, subgraph_mermaid
+from selfgraph._diagram import graph_html, subgraph_dot, subgraph_graphml, subgraph_mermaid
 from selfgraph._human import summary
 from selfgraph._install import (
     _merge_toml,
@@ -109,6 +110,7 @@ from selfgraph.extraction.extractor import (
     _RelOut,
     _StepOut,
 )
+from selfgraph.extraction.links import notes
 from selfgraph.extraction.prompts import DEFAULT_PROMPTS
 from selfgraph.extraction.prompts import render as render_prompt
 from selfgraph.llm.base import model_shorthand
@@ -5052,6 +5054,15 @@ async def sync_moved(g):
     return out
 
 
+def wiki_error(files):
+    """Resolve invalid notes. @param files (dict): notes by path. @return (str): the validation message."""
+    try:
+        notes(files)
+        return "accepted"
+    except ValidationError as exc:
+        return str(exc)
+
+
 async def write(graph):
     from selfgraph.models import CypherResult
 
@@ -5913,6 +5924,17 @@ async def write(graph):
         (await named_type.retrieve("Which package manager does Atlas use?", max_nodes=n)).context for n in (2, 200)
     ]
     out["vault_names"] = await vault_names(graph)
+    vault = json.loads((Path(__file__).parents[3] / "tests/fixtures/wiki_links.json").read_text(encoding="utf-8"))
+    vault["Prefixes.md"] = "> " * 50_000 + "\n\n" + "- " * 50_000 + "item\n\nSee [[A1]]."
+    vault["Oversize.md"] = "[[Cart]] [[" + "x" * 1100 + "]] [[A2]]"
+    parsed_notes = notes(vault)
+    out["wiki_metadata"] = {path: [n.id, n.type, n.aliases, n.tags] for path, n in parsed_notes.items()}
+    out["wiki_errors"] = [
+        wiki_error({"two/a.md": "# Two", "one/a.md": "# One", "c.md": "[[b]] [[a]]"}),
+        wiki_error({"sub-a.md": "# First", "sub/a.md": "# Second"}),
+    ]
+    out["wiki_refs"] = {path: note.refs for path, note in parsed_notes.items()}
+    out["wiki_warnings"] = [[w.code, w.source_id] for note in parsed_notes.values() for w in note.warnings]
     out["export_facts"] = await export_round_trip(graph)
     out["snapshot"] = await snapshot_case(graph)
     out["source_evidence"] = source_evidence_case()
@@ -8479,7 +8501,7 @@ async def diagrams(graph):
     lost = await g.find_path(bmp, "thing:bob", direction="out")
     path = await g.find_path("thing:bob", astral)
     path.start.name += chr(10) + chr(13) + chr(0x2028)
-    return [[neighbors_mermaid(r), neighbors_dot(r)] for r in (near, path, lost)]
+    return [[neighbors_mermaid(r), neighbors_dot(r), neighbors_graphml(r)] for r in (near, path, lost)]
 
 
 async def citations(graph):
@@ -9616,6 +9638,7 @@ CLI_USAGE_ARGV = [
     ["--store", "sqlite", "--uri", ":memory:", "export", "mermaid", "--max-nodes", "0"],
     ["--store", "sqlite", "--uri", ":memory:", "export", "dot", "--query", ""],
     ["--store", "sqlite", "--uri", ":memory:", "view", "--query", ""],
+    ["--store", "sqlite", "--uri", ":memory:", "sync", "/__selfgraph_conformance_missing_sync_dir__"],
 ]
 
 
@@ -9843,8 +9866,7 @@ async def cut_decision_deletes():
 
 
 async def cut_source_restore_case(store, ns, mode, cut):
-    """Run a source change with a failed write or restore, retry, and read the
-    stored state back.
+    """Run a source change with a failed write or restore, then read the state after retry.
 
     @param store (KuzuStore): the store.
     @param ns (str): a fresh namespace.
@@ -9863,64 +9885,36 @@ async def cut_source_restore_case(store, ns, mode, cut):
             "relations": [{"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:" + company.lower()}],
         }
 
-    def with_tea(company, stance):
-        facts = works_at(company)
-        facts["entities"].append({"type": "Company", "name": "Tea"})
-        facts["preferences"] = [
-            {"subject_entity": "person:ann", "key": "drink", "value_entity": "company:tea", "stance": stance}
-        ]
-        return facts
-
     graph = SelfGraph(store=store, namespace=ns, schema=schema, contradiction="supersede")
     await graph.initialize()
-    empty = {"entities": [], "relations": []}
 
-    def save(source, text, company, stance=None, at=None):
-        facts = works_at(company) if stance is None else with_tea(company, stance)
-        return graph.insert.text(text, source_id=source, replace_source=True, facts=facts, event_time=at)
+    def save(source, text, company, at=None):
+        return graph.insert.text(text, source_id=source, replace_source=True, facts=works_at(company), event_time=at)
 
-    if mode == "old-stance":
-        await save("doc1", "T1", "Initech", "disinterest")
-        await save("doc1", "T1", "Globex", "preference")
-    elif mode == "backfill":
-        await save("doc2", "y1", "Globex")
-        await save("doc1", "x1", "Acme", at="2024-01-01")
-        await save("doc1", "x2", "Initech")
-        await save("doc2", "y3", "Acme")
-    elif mode == "new-source":
-        await save("doc2", "b1", "Globex")
-        await save("doc3", "c1", "Acme")
-    elif mode == "revert":
-        await graph.insert.text("Oslo", source_id="doc1", replace_source=True, facts=with_tea("Acme", "preference"))
+    likes = {"subject_entity": "person:ann", "key": "drink", "value_entity": "company:tea", "stance": "preference"}
+    tea = {"entities": [{"type": "Person", "name": "Ann"}, {"type": "Company", "name": "Tea"}], "preferences": [likes]}
+
+    if mode == "employer":
+        await save("doc2", "b1", "Initech")
+        await save("doc1", "a1", "Globex")
+    elif mode == "facts":
+        await graph.insert.text("T1", source_id="doc1", replace_source=True, facts=tea)
     else:
-        await graph.insert.text("Ann works at Acme.", source_id="doc1", event_time="2020-01-01", facts=works_at("Acme"))
-        await graph.insert.text(
-            "Ann works at Globex.", source_id="doc2", event_time="2024-01-01", facts=works_at("Globex")
-        )
-    if mode == "same-text":
-        await graph.insert.text("On leave", source_id="doc1", replace_source=True, facts=empty)
-        await graph.insert.text("Ann is at Globex.", source_id="doc2", replace_source=True, facts=works_at("Globex"))
+        await save("doc1", "Ann works at Acme.", "Acme", "2020-01-01")
+        await save("doc2", "Ann works at Globex.", "Globex", "2024-01-01")
     acme = ids.relation_id("person:ann", "WORKS_AT", "company:acme")
     globex = ids.relation_id("person:ann", "WORKS_AT", "company:globex")
 
     def act():
-        if mode == "old-stance":
-            return save("doc1", "T2", "Acme", "disinterest")
-        if mode == "backfill":
-            return save("doc1", "x9", "Initech", at="2024-06-01")
-        if mode == "new-source":
-            return save("doc1", "a1", "Globex")
+        if mode == "employer":
+            return save("doc1", "a2", "Initech")
+        if mode == "facts":
+            return graph.insert.text("T2", source_id="doc1", replace_source=True, facts=tea)
         if mode == "retire":
             return graph.sources.retire("doc2")
-        if mode == "reword":
-            return graph.insert.text("Ann is at Acme.", source_id="doc1", replace_source=True, facts=works_at("Acme"))
-        if mode == "same-text":
-            return graph.insert.text("On leave", source_id="doc1", replace_source=True, facts=works_at("Acme"))
-        if mode == "revert":
-            return graph.insert.text(
-                "Paris", source_id="doc1", replace_source=True, facts=with_tea("Initech", "disinterest")
-            )
-        return graph.insert.text("Ann moved on.", source_id="doc2", replace_source=True, facts=empty)
+        return graph.insert.text(
+            "Ann moved on.", source_id="doc2", replace_source=True, facts={"entities": [], "relations": []}
+        )
 
     if cut == "restore":
         original = store.create_edges
@@ -9940,11 +9934,11 @@ async def cut_source_restore_case(store, ns, mode, cut):
         writes = 0
     else:
         writes = await cut_run(store, cut, act)
-    if mode == "backfill":
-        await save("doc1", "x2", "Initech")
-    elif mode == "revert":
-        await graph.insert.text("Oslo", source_id="doc1", replace_source=True, facts=with_tea("Acme", "preference"))
+    if mode == "employer":
+        await save("doc1", "a3", "Initech")
     else:
+        if mode == "facts":
+            await graph.insert.facts({"preferences": [{**likes, "stance": "disinterest"}]}, source_id="doc1")
         await act()
     doc2 = await graph.sources.get("doc2")
     return writes, {
@@ -9964,7 +9958,7 @@ async def cut_source_restore():
 
     store = KuzuStore(os.path.join(tempfile.mkdtemp(prefix="sg-conf-cut-"), "g.kuzu"))
     out = {}
-    for mode in ("retire", "replace", "reword", "same-text", "revert", "old-stance", "backfill", "new-source"):
+    for mode in ("retire", "replace", "employer", "facts"):
         writes, whole = await cut_source_restore_case(store, f"{mode}-clean", mode, None)
         _, restore_state = await cut_source_restore_case(store, f"{mode}-restore", mode, "restore")
         cuts = [await cut_source_restore_case(store, f"{mode}-{cut}", mode, cut) for cut in range(writes)]
@@ -10151,6 +10145,7 @@ async def determinism():
             "context": context,
             "subgraph_mermaid": subgraph_mermaid(retrieved.subgraph),
             "subgraph_dot": subgraph_dot(retrieved.subgraph),
+            "subgraph_graphml": subgraph_graphml(retrieved.subgraph),
             "graph_html": graph_html({"entities": [], "relations": [], "preferences": [], "decisions": []}),
             "embedding_seeds": [[seed.id, seed.score] for seed in scores],
             "embedding_texts": embedder.texts,

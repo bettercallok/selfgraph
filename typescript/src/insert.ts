@@ -755,7 +755,7 @@ async function finishSourceReplacement(
  * @param source (Provenance): the source and provenance fields.
  * @param facts (ParsedExtraction): the resolved facts.
  * @param resolution (Resolution | null): the resolution the insert planned.
- * @param check ({ judged: boolean; caps: ReadonlyMap<string, unknown>; version: string | null; before: Props | null; start: Date | null; conflicts: ContradictionMode }): the contradiction check, which reads what the insert writes, and the facts as given.
+ * @param check ({ judged: boolean; caps: ReadonlyMap<string, unknown>; version: string | null; before: Props | null; start: Date | null; conflicts: ContradictionMode; saidAt: Date | null }): the contradiction check and the source version being saved.
  * @return (Promise<[Set<string>, boolean, Set<string>, boolean, ops.SourceRetry | null]>): the ids the source's current versions support, true for a source first stated by this insert, what ops.returnedTargets lists, whether to mark the version, and what ops.sourceRetry finds after a stopped write, else null.
  */
 async function sourceState(
@@ -771,6 +771,7 @@ async function sourceState(
     before: Props | null;
     start: Date | null;
     conflicts: ContradictionMode;
+    saidAt: Date | null;
   },
 ): Promise<[Set<string>, boolean, Set<string>, boolean, ops.SourceRetry | null]> {
   const replaced = source.replace_source ? source.source_id : null;
@@ -780,14 +781,15 @@ async function sourceState(
   if (stopped) await ops.recountSources(tx, ns, [...prior].sort(comparePy));
   const tracked = stopped !== undefined && !source.waits;
   const plain = source.restated && source.fingerprint == null && !check.judged && !check.caps.size && !prior.size;
-  if (plain && !(resolution && changedFacts(resolution))) {
+  if (plain && check.saidAt === null && !(resolution && changedFacts(resolution))) {
     if (await ops.firstStatement(tx, ns, replaced, facts, source.warnings))
       return [prior, true, new Set(), tracked, null];
   }
   const retry = stopped && replaced !== null ? await ops.sourceRetry(tx, ns, replaced, prior) : null;
   const { version, before, start, conflicts } = check;
   const undated = before !== null && start === null && conflicts === "supersede" ? version : null;
-  const returned = await ops.returnedTargets(tx, ns, replaced, prior, facts, retry, undated);
+  const again = check.saidAt === null ? replaced : source.source_id;
+  const returned = await ops.returnedTargets(tx, ns, again, prior, facts, retry, undated, check.saidAt);
   if (!source.replace_source && source.source_id !== null) {
     for (const resaved of await ops.resavedTargets(tx, ns, source.source_id, version, facts)) returned.add(resaved);
   }
@@ -949,6 +951,11 @@ export class Insert {
         await ops.lockKeys(tx, ns, [ids.sourceNodeId(source.source_id)]);
         await guard?.(tx);
       }
+      const had = source.source_id === null ? [] : await ops.currentVersions(tx, ns, source.source_id);
+      const { source_id: id, parsed_text: body, sizes = null, replace_source: replace } = source;
+      const version = id === null ? null : await insertVersion(tx, ns, id, body, sizes, facts, replace);
+      const before = version === null ? null : await tx.getNode(ns, L_SOURCE_VERSION, version);
+      const saidAt = ops.savedAt(before, had, source.waits);
       const missing: string[] | undefined = placeholders ? [] : undefined;
       const valid = await ops.validateFacts(
         tx,
@@ -974,13 +981,10 @@ export class Insert {
       const checked = await enforceSchema(tx, ns, resolved, activeSchema, mode, true, maxCount, null, true);
       const found = [...outdated, ...(extracted ? [] : ops.foldedWarnings(canonical))];
       if (mode === "strict" && conflicts === "warn")
-        await ops.requireMaxCount(tx, ns, caps, resolved.relations, start, createdAt);
+        await ops.requireMaxCount(tx, ns, caps, resolved.relations, start, createdAt, saidAt);
       await ops.requireRelationIdentities(tx, ns, resolved.relations);
       await ops.requirePreferenceIdentities(tx, ns, resolved.preferences);
-      const { source_id: id, parsed_text: body, sizes = null, replace_source: replace } = source;
-      const version = id === null ? null : await insertVersion(tx, ns, id, body, sizes, facts, replace);
-      const before = version === null ? null : await tx.getNode(ns, L_SOURCE_VERSION, version);
-      const check = { judged, caps, version, before, start, conflicts };
+      const check = { judged, caps, version, before, start, conflicts, saidAt };
       const [prior, fresh, returned, tracked, retry] = await sourceState(tx, ns, source, resolved, resolution, check);
       let judgment: ((at: Date) => Promise<InsertWarning[]>) | null = null;
       if (judged && llm !== null) {
@@ -990,7 +994,7 @@ export class Insert {
           resolved.relations.map((rel) => [rel, []] as const),
           start,
           createdAt,
-          { contradiction: conflicts, caps, returned, dry_run: true },
+          { contradiction: conflicts, caps, returned, dry_run: true, said_at: saidAt },
         );
         judgment = await judgeContradictions(
           tx,
@@ -1000,13 +1004,12 @@ export class Insert {
           caps,
           createdAt,
           new Map(resolved.entities.map((ent) => [ent.id || ids.entityId(ent.type, ent.name), ent.name])),
+          saidAt,
         );
       }
       let sourceVersion: string | null = null;
       let baseEvidence: Evidence[] = [];
       let recorded: Props | null = null;
-      const had = source.source_id === null ? [] : await ops.currentVersions(tx, ns, source.source_id);
-
       const stored =
         replace === true && id !== null && !fresh && (await tx.nodeExists(ns, L_SOURCE, ids.sourceNodeId(id)));
       const restates = source.restated === true && before !== null;
@@ -1068,6 +1071,7 @@ export class Insert {
         returned,
         unfinished: prior,
         evidence_first: tracked,
+        said_at: saidAt,
         ...(via ? { via } : {}),
       });
       if (judgment !== null) found.push(...(await judgment(createdAt)));
@@ -1085,6 +1089,7 @@ export class Insert {
         true,
         returned,
         source.source_id,
+        saidAt,
       );
       const preferences = await reviseRestated(tx, ns, source.source_id, written, createdAt);
       report(2);

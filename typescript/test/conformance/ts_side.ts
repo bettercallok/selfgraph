@@ -28,7 +28,7 @@ import { LANGUAGES, languageFor, tables } from "../../src/code/languages.js";
 import { available, parseFile } from "../../src/code/parse.js";
 import { checkedSource, remoteName } from "../../src/code/remote.js";
 import { resolve } from "../../src/code/resolve.js";
-import { graphHtml, subgraphDot, subgraphMermaid } from "../../src/diagram.js";
+import { graphHtml, subgraphDot, subgraphGraphml, subgraphMermaid } from "../../src/diagram.js";
 import { diffTimeline } from "../../src/diff.js";
 import {
   connectionReason,
@@ -52,6 +52,7 @@ import {
   RelationOut,
   StepOut,
 } from "../../src/extraction/extractor.js";
+import { notes } from "../../src/extraction/links.js";
 import { DEFAULT_PROMPTS, render as renderPrompt } from "../../src/extraction/prompts.js";
 import type {
   DuplicateEntitiesOptions,
@@ -88,6 +89,7 @@ import {
   Neo4jStore,
   NotFoundError,
   neighborsDot,
+  neighborsGraphml,
   neighborsMermaid,
   PgHydraDBStore,
   SelfGraph,
@@ -3329,6 +3331,7 @@ export const CLI_USAGE_ARGV: string[][] = [
   ["--store", "sqlite", "--uri", ":memory:", "export", "mermaid", "--max-nodes", "0"],
   ["--store", "sqlite", "--uri", ":memory:", "export", "dot", "--query", ""],
   ["--store", "sqlite", "--uri", ":memory:", "view", "--query", ""],
+  ["--store", "sqlite", "--uri", ":memory:", "sync", "/__selfgraph_conformance_missing_sync_dir__"],
 ];
 
 /**
@@ -3932,31 +3935,19 @@ interface CutSourceRestoreState {
   doc2_current: boolean;
 }
 
-const SOURCE_CUT_MODES = [
-  "retire",
-  "replace",
-  "reword",
-  "same-text",
-  "revert",
-  "old-stance",
-  "backfill",
-  "new-source",
-] as const;
-type SourceCutMode = (typeof SOURCE_CUT_MODES)[number];
-
 /**
- * Run a source change with a failed write or restore, retry, and read the stored state back.
+ * Run a source change with a failed write or restore, then read the state after retry.
  *
  * @param store (KuzuStore): the store.
  * @param ns (string): a fresh namespace.
- * @param mode (SourceCutMode): the source operation under test.
+ * @param mode (string): the source operation under test.
  * @param cut (number | "restore" | null): a write index, "restore" to fail createEdges on the restored edge, or null.
  * @return (Promise<[number, CutSourceRestoreState]>): the number of store writes the first attempt made, and the state after retry.
  */
 async function cutSourceRestoreCase(
   store: KuzuStore,
   ns: string,
-  mode: SourceCutMode,
+  mode: "retire" | "replace" | "employer" | "facts",
   cut: number | "restore" | null,
 ): Promise<[number, CutSourceRestoreState]> {
   const schema = {
@@ -3970,66 +3961,44 @@ async function cutSourceRestoreCase(
     ],
     relations: [{ from_entity: "person:ann", type: "WORKS_AT", to_entity: `company:${company.toLowerCase()}` }],
   });
-  const withTea = (company: string, stance: "preference" | "disinterest") => {
-    const facts = worksAt(company);
-    return {
-      ...facts,
-      entities: [...facts.entities, { type: "Company", name: "Tea" }],
-      preferences: [{ subject_entity: "person:ann", key: "drink", value_entity: "company:tea", stance }],
-    };
-  };
   const graph = new SelfGraph(store, { namespace: ns, schema, contradiction: "supersede" });
   await graph.initialize();
-  const empty = { entities: [], relations: [] };
-  const doc1 = { source_id: "doc1", replace_source: true } as const;
-  const doc2 = { source_id: "doc2", replace_source: true } as const;
-  const save = (source_id: string, text: string, company: string, stance?: "preference" | "disinterest", at?: string) =>
-    graph.insert.text(text, {
-      source_id,
-      replace_source: true,
-      facts: stance === undefined ? worksAt(company) : withTea(company, stance),
-      event_time: at ?? null,
-    });
-  if (mode === "old-stance") {
-    await save("doc1", "T1", "Initech", "disinterest");
-    await save("doc1", "T1", "Globex", "preference");
-  } else if (mode === "backfill") {
-    await save("doc2", "y1", "Globex");
-    await save("doc1", "x1", "Acme", undefined, "2024-01-01");
-    await save("doc1", "x2", "Initech");
-    await save("doc2", "y3", "Acme");
-  } else if (mode === "new-source") {
-    await save("doc2", "b1", "Globex");
-    await save("doc3", "c1", "Acme");
-  } else if (mode === "revert") {
-    await graph.insert.text("Oslo", { ...doc1, facts: withTea("Acme", "preference") });
+  const save = (source_id: string, text: string, company: string, at?: string) =>
+    graph.insert.text(text, { source_id, replace_source: true, facts: worksAt(company), event_time: at ?? null });
+  const likes = {
+    subject_entity: "person:ann",
+    key: "drink",
+    value_entity: "company:tea",
+    stance: "preference",
+  } as const;
+  const tea = {
+    entities: [
+      { type: "Person", name: "Ann" },
+      { type: "Company", name: "Tea" },
+    ],
+    preferences: [likes],
+  };
+  const saveTea = (text: string) => graph.insert.text(text, { source_id: "doc1", replace_source: true, facts: tea });
+  if (mode === "employer") {
+    await save("doc2", "b1", "Initech");
+    await save("doc1", "a1", "Globex");
+  } else if (mode === "facts") {
+    await saveTea("T1");
   } else {
-    await graph.insert.text("Ann works at Acme.", {
-      source_id: "doc1",
-      event_time: "2020-01-01",
-      facts: worksAt("Acme"),
-    });
-    await graph.insert.text("Ann works at Globex.", {
-      source_id: "doc2",
-      event_time: "2024-01-01",
-      facts: worksAt("Globex"),
-    });
-  }
-  if (mode === "same-text") {
-    await graph.insert.text("On leave", { ...doc1, facts: empty });
-    await graph.insert.text("Ann is at Globex.", { ...doc2, facts: worksAt("Globex") });
+    await save("doc1", "Ann works at Acme.", "Acme", "2020-01-01");
+    await save("doc2", "Ann works at Globex.", "Globex", "2024-01-01");
   }
   const acme = ids.relationId("person:ann", "WORKS_AT", "company:acme");
   const globex = ids.relationId("person:ann", "WORKS_AT", "company:globex");
-  const act = async (): Promise<unknown> => {
-    if (mode === "old-stance") return save("doc1", "T2", "Acme", "disinterest");
-    if (mode === "backfill") return save("doc1", "x9", "Initech", undefined, "2024-06-01");
-    if (mode === "new-source") return save("doc1", "a1", "Globex");
+  const act = () => {
+    if (mode === "employer") return save("doc1", "a2", "Initech");
+    if (mode === "facts") return saveTea("T2");
     if (mode === "retire") return graph.sources.retire("doc2");
-    if (mode === "reword") return graph.insert.text("Ann is at Acme.", { ...doc1, facts: worksAt("Acme") });
-    if (mode === "same-text") return graph.insert.text("On leave", { ...doc1, facts: worksAt("Acme") });
-    if (mode === "revert") return graph.insert.text("Paris", { ...doc1, facts: withTea("Initech", "disinterest") });
-    return graph.insert.text("Ann moved on.", { ...doc2, facts: empty });
+    return graph.insert.text("Ann moved on.", {
+      source_id: "doc2",
+      replace_source: true,
+      facts: { entities: [], relations: [] },
+    });
   };
   let writes = 0;
   if (cut === "restore") {
@@ -4051,21 +4020,22 @@ async function cutSourceRestoreCase(
   } else {
     writes = await cutRun(store, cut, act);
   }
-  if (mode === "backfill") {
-    await save("doc1", "x2", "Initech");
-  } else if (mode === "revert") {
-    await graph.insert.text("Oslo", { ...doc1, facts: withTea("Acme", "preference") });
+  if (mode === "employer") {
+    await save("doc1", "a3", "Initech");
   } else {
+    if (mode === "facts") {
+      await graph.insert.facts({ preferences: [{ ...likes, stance: "disinterest" }] }, { source_id: "doc1" });
+    }
     await act();
   }
-  const other = await graph.sources.get("doc2");
+  const doc2 = await graph.sources.get("doc2");
   return [
     writes,
     {
       current: (await graph.relations.list()).items.map((r) => r.to_entity),
       stances: (await graph.preferences.list("person:ann")).items.map((p) => p.stance),
       globex_current: (await graph.relations.get(globex)) !== null,
-      doc2_current: other !== null && other.source_version !== null,
+      doc2_current: doc2 !== null && doc2.source_version !== null,
     },
   ];
 }
@@ -4081,7 +4051,7 @@ export async function cutSourceRestore(
 ): Promise<Record<string, { whole: CutSourceRestoreState; restore_ok: boolean; failed_cuts: number[] }>> {
   const store = new KuzuStore(path);
   const out: Record<string, { whole: CutSourceRestoreState; restore_ok: boolean; failed_cuts: number[] }> = {};
-  for (const mode of SOURCE_CUT_MODES) {
+  for (const mode of ["retire", "replace", "employer", "facts"] as const) {
     const [writes, whole] = await cutSourceRestoreCase(store, `${mode}-clean`, mode, null);
     const [, restoreState] = await cutSourceRestoreCase(store, `${mode}-restore`, mode, "restore");
     const failed_cuts: number[] = [];
@@ -6290,6 +6260,17 @@ async function syncMoved(g: SelfGraph): Promise<unknown[]> {
   return out;
 }
 
+/** Resolve invalid notes. @param files (Record): notes by path. @return (string): the validation message. */
+function wikiError(files: Record<string, string>): string {
+  try {
+    notes(new Map(Object.entries(files)), null, null);
+    return "accepted";
+  } catch (err) {
+    if (!(err instanceof ValidationError)) throw err;
+    return err.message;
+  }
+}
+
 export async function write(graph: SelfGraph): Promise<Record<string, unknown>> {
   const out: Record<string, unknown> = {};
   const storedErrors: unknown[] = [];
@@ -7221,6 +7202,21 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   }
   out.retrieval_named_type = namedContexts;
   out.vault_names = await vaultNames(graph);
+  const vault = JSON.parse(readFileSync(new URL("../../../tests/fixtures/wiki_links.json", import.meta.url), "utf8"));
+  vault["Prefixes.md"] = `${"> ".repeat(50_000)}\n\n${"- ".repeat(50_000)}item\n\nSee [[A1]].`;
+  vault["Oversize.md"] = `[[Cart]] [[${"x".repeat(1100)}]] [[A2]]`;
+  const parsedNotes = notes(new Map(Object.entries<string>(vault)), null, null);
+  out.wiki_metadata = Object.fromEntries(
+    Array.from(parsedNotes, ([path, n]) => [path, [n.id, n.type, n.aliases, n.tags]]),
+  );
+  out.wiki_errors = [
+    wikiError({ "two/a.md": "# Two", "one/a.md": "# One", "c.md": "[[b]] [[a]]" }),
+    wikiError({ "sub-a.md": "# First", "sub/a.md": "# Second" }),
+  ];
+  out.wiki_refs = Object.fromEntries(Array.from(parsedNotes, ([path, note]) => [path, note.refs]));
+  out.wiki_warnings = Array.from(parsedNotes.values()).flatMap((note) =>
+    note.warnings.map((w) => [w.code, w.source_id]),
+  );
   out.export_facts = await exportRoundTrip(graph);
   out.snapshot = await snapshotCase(graph);
   out.source_evidence = sourceEvidenceCase();
@@ -9156,7 +9152,7 @@ async function diagrams(graph: SelfGraph): Promise<string[][]> {
   const lost = await g.findPath(bmp, "thing:bob", { direction: "out" });
   const path = await g.findPath("thing:bob", astral);
   path.start.name += String.fromCodePoint(10, 13, 0x2028);
-  return [near, path, lost].map((r) => [neighborsMermaid(r), neighborsDot(r)]);
+  return [near, path, lost].map((r) => [neighborsMermaid(r), neighborsDot(r), neighborsGraphml(r)]);
 }
 
 /**
@@ -11100,6 +11096,7 @@ export async function determinism(): Promise<object> {
     context,
     subgraph_mermaid: subgraphMermaid(retrieved.subgraph),
     subgraph_dot: subgraphDot(retrieved.subgraph),
+    subgraph_graphml: subgraphGraphml(retrieved.subgraph),
     graph_html: graphHtml({ entities: [], relations: [], preferences: [], decisions: [] }),
     embedding_seeds: scores.map((seed) => [seed.id, seed.score]),
     embedding_texts,

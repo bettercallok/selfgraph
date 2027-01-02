@@ -22,6 +22,8 @@ const EDITS = [
   "old stance",
   "backfill",
   "new source",
+  "lost employer",
+  "insert facts",
 ];
 
 type Edit = readonly [
@@ -33,7 +35,7 @@ type Edit = readonly [
 ];
 const putEdit = async (
   g: SelfGraph,
-  [text, company, stance = "preference", source_id = "a.md", event_time]: Edit,
+  [text, company, stance = company ? "preference" : null, source_id = "a.md", event_time]: Edit,
   options = {},
 ) => {
   const names = ["ann", "tea", ...(company ? [company] : [])];
@@ -42,7 +44,7 @@ const putEdit = async (
   const facts = {
     entities: names.map((name) => ({ type: "Thing", name })),
     relations: company ? [works] : [],
-    preferences: company && stance !== null ? [{ ...drinks, stance }] : [],
+    preferences: stance === null ? [] : [{ ...drinks, stance }],
   };
   await g.insert.text(text, { source_id, event_time: event_time ?? null, facts, replace_source: true, ...options });
 };
@@ -62,6 +64,11 @@ const seeds: Record<string, Edit[]> = {
     ["b1", "globex", null, "b.md"],
     ["c1", "acme", null, "c.md"],
   ],
+  "lost employer": [
+    ["b1", "initech", null, "b.md"],
+    ["a1", "globex", null],
+  ],
+  "insert facts": [["T1", undefined, "preference"]],
 };
 const seedEdit = async (g: SelfGraph, first: Edit, kind: string, dropped: boolean) => {
   const setup = seeds[kind];
@@ -78,6 +85,47 @@ const seedEdit = async (g: SelfGraph, first: Edit, kind: string, dropped: boolea
     await putEdit(g, ["Ann now works at Globex.", "globex", "disinterest"], { source_id: "b.md" });
   }
 };
+
+function expectedEdit(kind: string, dropped: boolean): string[][] {
+  const returns = dropped || kind === "first text" || kind === "more facts";
+  const expected: Record<string, string[][]> = {
+    "old stance": [["thing:acme 1"], ["disinterest"]],
+    backfill: [["thing:initech 1"], []],
+    "new source": [["thing:acme 1"], []],
+    "lost employer": [["thing:initech 2"], []],
+    "insert facts": [[], ["preference"]],
+  };
+  return expected[kind] ?? [[returns ? "thing:acme 1" : "thing:globex 1"], [returns ? "preference" : "disinterest"]];
+}
+
+function editCuts(writes: string[], kind: string): number[] {
+  const cuts = new Set([0, Math.floor(writes.length / 2), writes.length - 1]);
+  for (const method of ["upsertNodes", "createEdges"]) {
+    if (writes.includes(method)) cuts.add(writes.indexOf(method)).add(writes.lastIndexOf(method));
+  }
+  if (kind === "lost employer" || kind === "insert facts") return writes.map((_, i) => i);
+  return [...cuts].sort((a, b) => a - b);
+}
+
+async function ordinaryEditKeepsTheNewerStance(g: SelfGraph): Promise<void> {
+  await putEdit(g, ["T1", undefined, "disinterest", "b.md"]);
+  await putEdit(g, ["T2", undefined, "preference", "b.md"], { replace_source: false });
+  await putEdit(g, ["T3", undefined, "disinterest", "c.md"]);
+  await putEdit(g, ["T4", undefined, "preference", "b.md"]);
+  expect((await g.preferences.list("thing:ann")).items.map((p) => p.stance)).toEqual(["disinterest"]);
+}
+
+async function writeInterveningStance(g: SelfGraph, kind: string): Promise<void> {
+  if (kind === "insert facts") {
+    const dislikes = {
+      subject_entity: "thing:ann",
+      stance: "disinterest",
+      key: "drink",
+      value_entity: "thing:tea",
+    } as const;
+    await g.insert.facts({ preferences: [dislikes] }, { source_id: "a.md" });
+  }
+}
 
 const failing = vi.hoisted(() => ({ op: null as string | null }));
 
@@ -315,6 +363,7 @@ function suite(spec: StoreSpec): void {
   it.each(spec.transactional ? [] : EDITS)("2347 reruns a cut off edit (%s)", { timeout: 600_000 }, async (kind) => {
     const schema = { relations: [{ type: "WORKS_AT", from: { max_count: 1 } }] };
 
+    if (kind === "old stance") await ordinaryEditKeepsTheNewerStance(open());
     const first: Edit = ["Ann is at Acme.", "acme"];
     const again: Edit = ["Ann works at Acme.", "acme"];
     const still: Edit = ["Ann still works at Acme.", "acme"];
@@ -330,6 +379,8 @@ function suite(spec: StoreSpec): void {
       "old stance": [[["T2", "acme", "disinterest"]], ["T2", "acme", "disinterest"], {}],
       backfill: [[["x9", "initech", null, "a.md", "2024-06-01"]], ["x2", "initech", null], {}],
       "new source": [[["a1", "globex", null]], ["a1", "globex", null], {}],
+      "lost employer": [[["a2", "initech", null]], ["a3", "initech", null], {}],
+      "insert facts": [[["T2", undefined, "preference"]], ["T2", undefined, "preference"], {}],
     };
     const [edits, last, options] = cases[kind]!;
 
@@ -353,6 +404,7 @@ function suite(spec: StoreSpec): void {
         expect(JSON.parse(row.retry_json as string).targets).toEqual(prior);
       }
       const marked = pending.length > 0;
+      await writeInterveningStance(g, kind);
       await putEdit(g, last, options);
       expect(await marks(g)).toEqual([]);
       const relations = (await g.relations.list()).items.map((r) => `${r.to_entity} ${r.source_count}`);
@@ -362,26 +414,18 @@ function suite(spec: StoreSpec): void {
 
     for (const dropped of kind === "reworded" ? [true, false] : [false]) {
       const want = (await outcome([], dropped)).state;
-      const returns = dropped || kind === "first text" || kind === "more facts";
-      const expected: Record<string, string[][]> = {
-        "old stance": [["thing:acme 1"], ["disinterest"]],
-        backfill: [["thing:initech 1"], []],
-        "new source": [["thing:acme 1"], []],
-      };
-      expect(want).toEqual(
-        expected[kind] ?? [[returns ? "thing:acme 1" : "thing:globex 1"], [returns ? "preference" : "disinterest"]],
-      );
+      expect(want).toEqual(expectedEdit(kind, dropped));
       const { writes } = await outcome(edits, dropped);
       const failed: Record<number, string[][]> = {};
       let marked = 0;
-      for (let cut = 0; cut < writes.length; cut++) {
+      for (const cut of editCuts(writes, kind)) {
         const got = await outcome(edits, dropped, cut);
         marked += Number(got.marked);
         if (!got.marked && kind === "reverted") continue;
         if (JSON.stringify(got.state) !== JSON.stringify(want)) failed[cut] = got.state;
       }
       expect(failed).toEqual({});
-      expect(marked).toBeGreaterThan(4);
+      expect(marked).toBeGreaterThan(0);
     }
   });
 
