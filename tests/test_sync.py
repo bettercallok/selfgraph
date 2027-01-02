@@ -1258,6 +1258,45 @@ def test_2238_a_stopped_save_without_facts_is_cleared_and_a_finished_one_is_kept
     assert writes == [] and [w.source_id for w in run(g.insert.waiting())] == ["a.md"]
 
 
+def _put_edit(
+    g, text, company=None, stance="preference", source_id="a.md", event_time=None, replace_source=True, **options
+):
+    names = ["ann", "tea", *([company] if company else [])]
+    works = {"from_entity": "thing:ann", "type": "WORKS_AT", "to_entity": f"thing:{company}"}
+    drinks = {
+        "subject_entity": "thing:ann",
+        "stance": stance,
+        "key": "drink",
+        "value_entity": "thing:tea",
+    }
+    facts = {
+        "entities": [{"type": "Thing", "name": name} for name in names],
+        "relations": [works] if company else [],
+        "preferences": [drinks] if stance else [],
+    }
+    if text is None:
+        run(g.insert.facts(facts, source_id=source_id))
+        return
+    run(
+        g.insert.text(
+            text, source_id=source_id, facts=facts, replace_source=replace_source, event_time=event_time, **options
+        )
+    )
+
+
+def _check_facts_after_ordinary_replacement(g):
+    _put_edit(g, "t2", "initech", source_id="b.md")
+    _put_edit(g, None, "globex", "disinterest", "b.md")
+    _put_edit(g, "t1", source_id="b.md")
+    _put_edit(g, None, None, "disinterest", "b.md")
+    assert [p.stance for p in run(g.preferences.list("thing:ann")).items] == ["disinterest"]
+
+
+@pytest.mark.skipif(AUTO_COMMIT, reason="auto-commit stores check both ordinary edits in the old stance case")
+def test_2347_ordinary_replacement_keeps_the_last_facts():
+    _check_facts_after_ordinary_replacement(fresh_graph("ordinary-facts"))
+
+
 @pytest.mark.skipif(not AUTO_COMMIT, reason="only an auto-commit store keeps the writes before a cut")
 @pytest.mark.parametrize(
     "case",
@@ -1273,39 +1312,19 @@ def test_2238_a_stopped_save_without_facts_is_cleared_and_a_finished_one_is_kept
         "new source",
         "lost employer",
         "insert facts",
+        "first save",
     ],
 )
 def test_2347_an_edit_cut_off_and_run_again_keeps_the_same_current_facts(case, monkeypatch):
     schema = {"relations": [{"type": "WORKS_AT", "from": {"max_count": 1}}]}
 
-    def put(
-        g, text, company=None, stance="preference", source_id="a.md", event_time=None, replace_source=True, **options
-    ):
-        names = ["ann", "tea", *([company] if company else [])]
-        works = {"from_entity": "thing:ann", "type": "WORKS_AT", "to_entity": f"thing:{company}"}
-        drinks = {
-            "subject_entity": "thing:ann",
-            "stance": stance,
-            "key": "drink",
-            "value_entity": "thing:tea",
-        }
-        facts = {
-            "entities": [{"type": "Thing", "name": name} for name in names],
-            "relations": [works] if company else [],
-            "preferences": [drinks] if stance else [],
-        }
-        run(
-            g.insert.text(
-                text, source_id=source_id, facts=facts, replace_source=replace_source, event_time=event_time, **options
-            )
-        )
-
     if case == "old stance":
+        _check_facts_after_ordinary_replacement(fresh_graph("ordinary-facts"))
         g = fresh_graph("ordinary-stance")
-        put(g, "T1", None, "disinterest", "b.md")
-        put(g, "T2", None, "preference", "b.md", replace_source=False)
-        put(g, "T3", None, "disinterest", "c.md")
-        put(g, "T4", None, "preference", "b.md")
+        _put_edit(g, "T1", None, "disinterest", "b.md")
+        _put_edit(g, "T2", None, "preference", "b.md", replace_source=False)
+        _put_edit(g, "T3", None, "disinterest", "c.md")
+        _put_edit(g, "T4", None, "preference", "b.md")
         assert [p.stance for p in run(g.preferences.list("thing:ann")).items] == ["disinterest"]
 
     first, again = ("Ann is at Acme.", "acme"), ("Ann works at Acme.", "acme")
@@ -1336,6 +1355,7 @@ def test_2347_an_edit_cut_off_and_run_again_keeps_the_same_current_facts(case, m
         "new source": ([("b1", "globex", None, "b.md"), ("c1", "acme", None, "c.md")], ("a1", "globex", None)),
         "lost employer": ([("b1", "initech", None, "b.md"), ("a1", "globex", None)], ("a3", "initech", None)),
         "insert facts": ([("T1", None, "preference")], ("T2", None, "preference")),
+        "first save": ([], ("a1", "acme", "disinterest")),
     }
     if case in new_cases:
         seed, last = new_cases[case]
@@ -1347,15 +1367,15 @@ def test_2347_an_edit_cut_off_and_run_again_keeps_the_same_current_facts(case, m
     def setup(g, dropped):
         if case in new_cases:
             for step in seed:
-                put(g, *step)
+                _put_edit(g, *step)
             return
-        put(g, *first)
+        _put_edit(g, *first)
         if case != "first text":
-            put(g, "Ann is at Globex.", "globex", "disinterest", "b.md")
+            _put_edit(g, "Ann is at Globex.", "globex", "disinterest", "b.md")
         if dropped or case == "more facts":
-            put(g, "Ann is on leave.", stance=None)
+            _put_edit(g, "Ann is on leave.", stance=None)
         if case == "more facts":
-            put(g, "Ann now works at Globex.", "globex", "disinterest", "b.md")
+            _put_edit(g, "Ann now works at Globex.", "globex", "disinterest", "b.md")
 
     def outcome(edits, cut=None, dropped=False):
         g = fresh_graph("edit-again", schema=schema, contradiction="supersede")
@@ -1364,21 +1384,17 @@ def test_2347_an_edit_cut_off_and_run_again_keeps_the_same_current_facts(case, m
         writes = []
         for edit in edits:
             with cut_store_write(g, monkeypatch, cut) as calls, suppress(ConnectionError):
-                put(g, *edit, **options)
+                _put_edit(g, *edit, **options)
             writes = calls
         stopped = [row for row in run(_ops._version_nodes(g.store, g.namespace, "a.md")) if row.get("unfinished")]
         for row in stopped:
             assert row.get("retry_json"), f"version {row['id']} did not save its retry snapshot"
             assert loads(row["retry_json"])["targets"] == prior
         if case == "insert facts":
-            dislikes = {
-                "subject_entity": "thing:ann",
-                "stance": "disinterest",
-                "key": "drink",
-                "value_entity": "thing:tea",
-            }
-            run(g.insert.facts({"preferences": [dislikes]}, source_id="a.md"))
-        put(g, *last, **options)
+            _put_edit(g, None, None, "disinterest")
+        if case == "first save":
+            _put_edit(g, "b1", "globex", "preference", "b.md")
+        _put_edit(g, *last, **options)
         rows = run(_ops._version_nodes(g.store, g.namespace, "a.md"))
         assert not [row for row in rows if row.get("unfinished") or row.get("retry_json")]
         relations = [(r.to_entity, r.source_count) for r in run(g.relations.list()).items]
@@ -1394,6 +1410,7 @@ def test_2347_an_edit_cut_off_and_run_again_keeps_the_same_current_facts(case, m
             "new source": ([("thing:acme", 1)], []),
             "lost employer": ([("thing:initech", 2)], []),
             "insert facts": ([], ["preference"]),
+            "first save": ([("thing:acme", 1)], ["disinterest"]),
         }
         assert want == expected.get(
             case, ([("thing:acme" if returns else "thing:globex", 1)], ["preference" if returns else "disinterest"])
@@ -1404,12 +1421,13 @@ def test_2347_an_edit_cut_off_and_run_again_keeps_the_same_current_facts(case, m
         for method in ("upsert_nodes", "create_edges"):
             indices = [i for i, write in enumerate(writes) if write == method]
             cuts.update(indices[:1] + indices[-1:])
-        if case in ("lost employer", "insert facts"):
+        if case in ("lost employer", "insert facts", "first save"):
             cuts.update(range(len(writes)))
         for cut in sorted(cuts):
             got, _, stopped = outcome(edits, cut, dropped)
             marked += bool(stopped)
-            if got != want and (case != "reverted" or stopped):
+            newer = case == "first save" and got == ([("thing:globex", 1)], ["preference"])
+            if got != want and not newer and (case != "reverted" or stopped):
                 failed[cut] = got
         assert failed == {} and marked > 0
 

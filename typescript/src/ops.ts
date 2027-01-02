@@ -9699,6 +9699,7 @@ async function retiredInRetry(
   ids: string[],
   kind: "relation" | "preference",
   attempts: SourceRetry["attempts"],
+  initial: boolean,
 ): Promise<string[]> {
   const found = await relationVersions(runner, ns, ids.sort(comparePy), kind);
   const retired: string[] = [];
@@ -9706,7 +9707,13 @@ async function retiredInRetry(
     const props = newestEdge(edges)!.props;
     if (props.is_current) continue;
     const by = String(props.invalidated_by);
-    const attempt = attempts[String(props.invalidated_known_at)] ?? [];
+    const ended = String(props.invalidated_known_at ?? "");
+    if (initial) {
+      const created = String(props.created_at);
+      if (by.startsWith(`${kind}:`) && ended > created && attempts[created]?.includes(id)) retired.push(id);
+      continue;
+    }
+    const attempt = attempts[ended] ?? [];
     const backfilled = attempt.includes(id) && props.event_time && props.created_at === props.invalidated_known_at;
     if (attempt.includes(by) || backfilled) retired.push(id);
   }
@@ -9720,7 +9727,7 @@ async function ownRetiredStances(
   sourceId: string,
   ids: string[],
   standing: ReadonlySet<string>,
-  first: string | undefined,
+  first: string,
 ): Promise<string[]> {
   const edges = await relationVersions(runner, ns, ids.sort(comparePy), "preference");
   const opponents = new Map<string, Map<string, string>>();
@@ -9728,7 +9735,7 @@ async function ownRetiredStances(
     const row = newestEdge(group)!.props;
     const by = row.invalidated_by as string | null;
     const known = row.invalidated_known_at as string | null;
-    if (row.is_current || !by || !known || !(standing.has(by) || (first !== undefined && known > first))) continue;
+    if (row.is_current || !by || !known || !(standing.has(by) || known > first)) continue;
     const times = opponents.get(by) ?? new Map();
     times.set(known, id);
     opponents.set(by, times);
@@ -9842,12 +9849,16 @@ export async function returnedTargets(
   const attempts = retry?.attempts ?? {};
   const times = Object.keys(attempts).sort(comparePy);
   const first = times[0];
-  const heldRelations = relations.filter((id) => standing.has(id));
-  const heldPreferences = preferences.filter((id) => standing.has(id));
+  const resumed = new Set<string>();
   if (first !== undefined) {
-    const retiredRelations = await retiredInRetry(runner, ns, heldRelations, "relation", attempts);
-    const retiredStances = await retiredInRetry(runner, ns, heldPreferences, "preference", attempts);
-    for (const id of [...retiredRelations, ...retiredStances]) dropped.add(id);
+    const initial = !standing.size;
+    const held = (ids: string[]) => (initial ? ids : ids.filter((id) => standing.has(id)));
+    const retiredRelations = await retiredInRetry(runner, ns, held(relations), "relation", attempts, initial);
+    const retiredStances = await retiredInRetry(runner, ns, held(preferences), "preference", attempts, initial);
+    for (const id of [...retiredRelations, ...retiredStances]) (initial ? resumed : dropped).add(id);
+    const intended = new Set(Object.values(attempts).flat());
+    const candidates = preferences.filter((id) => standing.has(id) && intended.has(id));
+    for (const id of await ownRetiredStances(runner, ns, sourceId, candidates, standing, first)) dropped.add(id);
   }
   if (undatedVersion !== null) {
     const undated = facts.relations
@@ -9862,7 +9873,6 @@ export async function returnedTargets(
     );
     for (const id of restored) dropped.add(id);
   }
-  for (const id of await ownRetiredStances(runner, ns, sourceId, heldPreferences, standing, first)) dropped.add(id);
   const rows = await nodesWhere(runner, ns, L_EVIDENCE, "target_id", [...dropped].sort(comparePy), {
     source_id: sourceId,
   });
@@ -9875,7 +9885,7 @@ export async function returnedTargets(
     const candidates = relations.filter((id) => !standing.has(id) && !returned.has(id));
     for (const id of await finishDisplacement(runner, ns, candidates, standing, attempts)) returned.add(id);
   }
-  return returned;
+  return new Set([...returned, ...resumed]);
 }
 
 /** Find what a deferred extraction stated again based on what stood when its text was saved. */
@@ -10438,6 +10448,7 @@ async function restoredCounts(
  *   at the insert's effective time even when its evidence is from the version just recorded, as when the text is
  *   unchanged but what it yields is not.
  * @param wasCurrent (boolean): the kept version was linked and current before recording it again.
+ * @param stated (ReadonlySet<string>): the ids explicitly retained when restating the source.
  * @return ([string[], InsertWarning[], NodeRow[], SourceCounts]): the retired relation ids, one warning per decision,
  *   the version marks still to write last, and the counts to pass to keepWitnesses once they are written.
  */
@@ -10451,6 +10462,7 @@ export async function replaceSource(
   known: Date,
   restated = false,
   wasCurrent = false,
+  stated: ReadonlySet<string> = new Set(),
 ): Promise<[string[], InsertWarning[], NodeRow[], SourceCounts]> {
   const stored = restated ? null : await runner.getNode(ns, L_SOURCE_VERSION, version);
   if (stored !== null && (stored.replaced_by ?? null) === null) {
@@ -10459,7 +10471,20 @@ export async function replaceSource(
       loadsStored<Array<Record<string, string | null>>>(stored, "replacements_json", [], "array"),
     );
   }
-  return supersedeSource(runner, ns, sourceId, version, version, stale, at, known, restated, wasCurrent);
+  return supersedeSource(
+    runner,
+    ns,
+    sourceId,
+    version,
+    version,
+    stale,
+    at,
+    known,
+    restated,
+    wasCurrent,
+    new Set(),
+    stated,
+  );
 }
 
 /**
@@ -11893,6 +11918,7 @@ async function evidenceRowsOf(runner: Runner, ns: string, ids: readonly string[]
  * @param keep (string | null): the version of the source that stays current, or null when none does.
  * @param ids (readonly string[]): the target ids.
  * @param restated (boolean): evidence from this source no longer counts, whatever its version.
+ * @param stated (ReadonlySet<string>): the ids explicitly retained when restating the source.
  * @return ([Map<string, Props[]>, (r: Props) => boolean]): the evidence rows by target id, and whether a row still counts.
  */
 async function sourceSupport(
@@ -11902,6 +11928,7 @@ async function sourceSupport(
   keep: string | null,
   ids: readonly string[],
   restated = false,
+  stated: ReadonlySet<string> = new Set(),
 ): Promise<[Map<string, Props[]>, (r: Props) => boolean]> {
   const support = await evidenceRowsOf(runner, ns, ids);
   const others = dedupList(
@@ -11917,7 +11944,9 @@ async function sourceSupport(
     isHand(r)
       ? handStands(r)
       : r.source_version === `${r.source_id}:manual` ||
-        (r.source_id === sourceId ? !restated && r.source_version === keep : !replaced.has(r.source_version as string));
+        (r.source_id === sourceId
+          ? r.source_version === keep && (!restated || stated.has(String(r.target_id)))
+          : !replaced.has(r.source_version as string));
   return [support, active];
 }
 
@@ -12423,6 +12452,7 @@ async function dropStatements(
  * @param wasCurrent (boolean): the kept version was linked and current before recording it again.
  * @param erased (ReadonlySet<string>): the ids of the preferences about to be deleted for good, which no longer count
  *   as having held until they were retired.
+ * @param stated (ReadonlySet<string>): the ids explicitly retained when restating the source.
  * @return ([string[], InsertWarning[], NodeRow[], SourceCounts]): the retired relation ids, one warning per decision,
  *   the version marks still to write last, and the counts to pass to keepWitnesses once they are written.
  */
@@ -12438,6 +12468,7 @@ async function supersedeSource(
   restated = false,
   wasCurrent = false,
   erased: ReadonlySet<string> = new Set(),
+  stated: ReadonlySet<string> = new Set(),
 ): Promise<[string[], InsertWarning[], NodeRow[], SourceCounts]> {
   const rows = await versionNodes(runner, ns, sourceId);
   const histories = new Map(
@@ -12548,7 +12579,7 @@ async function supersedeSource(
     runner,
     ns,
     stances,
-    (ids) => sourceSupport(runner, ns, sourceId, head, ids, restated),
+    (ids) => sourceSupport(runner, ns, sourceId, head, ids, restated, stated),
     at,
     known,
     erased,

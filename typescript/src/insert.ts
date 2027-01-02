@@ -701,6 +701,7 @@ async function finishSourceReplacement(
           args.created_at,
           args.restates,
           args.was_current,
+          args.stated,
         );
   let written = args.entities;
   let relations =

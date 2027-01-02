@@ -32,21 +32,20 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
   );
 
   it.skipIf(!live.get("kuzu"))(
-    "keeps the same relations and preferences when a source change is interrupted",
+    "restores displaced max_count relations when retire or replace_source is retried after createEdges fails on restore",
     async () => {
       const result = await cutSourceRestore(tempKuzu("selfgraph-conf-cut-"));
       for (const [mode, run] of Object.entries(result)) {
         expect(run.whole).toEqual({
-          current: mode === "facts" ? [] : [mode === "employer" ? "company:initech" : "company:acme"],
-          stances: mode === "facts" ? ["preference"] : [],
+          current: ["company:acme"],
           globex_current: false,
-          doc2_current: mode === "replace" || mode === "employer",
+          doc2_current: mode === "replace",
         });
         expect(run.restore_ok).toBe(true);
         expect(run.failed_cuts).toEqual([]);
       }
       expect(py("kuzu_cut_source_restore", "-", "-")).toEqual(result);
     },
-    300_000,
+    180_000,
   );
 });
