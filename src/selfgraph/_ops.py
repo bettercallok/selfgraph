@@ -8893,7 +8893,7 @@ async def discard_retry_evidence(
         for r in support
         if r["source_id"] == source_id
         and r["source_version"] == version
-        and r["target_id"] in attempts.get(r.get("created_at"), ())
+        and r["target_id"] in attempts.get(r.get("created_at") or "", ())
     }
     if discarded:
         live = await _live_sources(runner, ns, [r for r in support if r["id"] not in discarded])
