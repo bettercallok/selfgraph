@@ -37,9 +37,9 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
       const result = await cutSourceRestore(tempKuzu("selfgraph-conf-cut-"));
       for (const [mode, run] of Object.entries(result)) {
         expect(run.whole).toEqual({
-          current: ["company:acme"],
-          globex_current: false,
-          doc2_current: mode === "replace",
+          current: [mode === "reword" ? "company:globex" : "company:acme"],
+          globex_current: mode === "reword",
+          doc2_current: mode !== "retire",
         });
         expect(run.restore_ok).toBe(true);
         expect(run.failed_cuts).toEqual([]);

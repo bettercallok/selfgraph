@@ -44,6 +44,7 @@ from ._snapshot import (
 from ._telemetry import UsageReporter, counted, telemetry_enabled
 from ._telemetry import telemetry_url as check_telemetry_url
 from ._tracing import neighbors_attributes, path_attributes, retrieve_attributes, search_attributes, span, traced_method
+from ._undo import undo_stopped
 from ._unicode import warm
 from .citations import CitationEvidence, check_citations
 from .code import Code
@@ -516,23 +517,21 @@ def _report(progress: Callable[[int, int], object] | None, kinds: tuple[Sequence
         progress(sum(map(len, kinds[: kind + 1])), sum(map(len, kinds)))
 
 
-async def _recount_stopped(
-    tx: GraphPrimitives, ns: str, replaced: str | None, prior: set[str], stopped: bool | None
-) -> bool | None:
-    """Count the sources of a replaced source's facts again when an earlier write of it stopped part way.
+async def _undo_stopped(
+    tx: GraphPrimitives, ns: str, replaced: str | None, stopped: bool | None
+) -> tuple[bool | None, set[str] | None]:
+    """Take back what an earlier write of a replaced source left when it stopped part way.
 
     @param tx (GraphPrimitives): the active transaction.
     @param ns (str): the namespace.
     @param replaced (str | None): the source being replaced, or None for none.
-    @param prior (set[str]): the ids its versions support.
     @param stopped (bool | None): whether a write stopped, or None to read it from the stored versions.
-    @return (bool | None): whether one did, or None when nothing is replaced and the caller did not say.
+    @return (tuple[bool | None, set[str] | None]): whether one did, or None when nothing is replaced and the caller did
+        not say, and the ids taken back, or None when the stopped write did not keep its time.
     """
     if stopped is None and replaced:
         stopped = bool(await _ops.stopped_sources(tx, ns, [replaced]))
-    if stopped:
-        await _ops.recount_sources(tx, ns, sorted(prior))
-    return stopped
+    return stopped, await undo_stopped(tx, ns, replaced) if stopped and replaced else None
 
 
 async def _resaved_targets(
@@ -2351,6 +2350,8 @@ class SelfGraph:
             _ops._require_datetime("event_time", default_event_time)
             if replace_source and source_id is not None:
                 await self._lock_source(tx, source_id, guard)
+            replaced = source_id if replace_source else None
+            left, undone = await _undo_stopped(tx, ns, replaced, stopped)
             missing: list[str] | None = [] if placeholders else None
             canonical = await _ops.validate_facts(
                 tx,
@@ -2374,9 +2375,9 @@ class SelfGraph:
             max_count = mode == "strict" and conflicts != "off"
             checked = await enforce_schema(tx, ns, resolved, active_schema, mode, max_count=max_count, upsert=True)
             found = [*outdated, *([] if extracted else _ops.folded_warnings(canonical))]
-            replaced = source_id if replace_source else None
             prior = await _ops.source_targets(tx, ns, replaced) if replaced else set()
-            left = await _recount_stopped(tx, ns, replaced, prior, stopped)
+            if left:
+                await _ops.recount_sources(tx, ns, sorted(prior.union(undone or ())))
             plain = restated and fingerprint is None and not (judged or caps or (resolution and resolution.changed))
             fresh = plain and not prior and await _ops.first_statement(tx, ns, replaced, resolved, warnings)
             had = [] if fresh or source_id is None else await _ops.current_versions(tx, ns, source_id)
@@ -2384,17 +2385,15 @@ class SelfGraph:
             if source_id is not None:
                 version = await insert_version(tx, ns, source_id, parsed_text, sizes, facts, replace_source)
                 before = await tx.get_node(ns, L_SOURCE_VERSION, version)
+                before = None if before is not None and _ops.never_took_effect(before) else before
             said_at = None if waits else _ops.saved_at(before, had)
             if mode == "strict" and conflicts == "warn":
                 await _ops.require_max_count(tx, ns, caps, resolved.relations, start, created_at, said_at)
             await _ops.require_relation_identities(tx, ns, resolved.relations)
             await _ops.require_preference_identities(tx, ns, resolved.preferences)
-            retry = await _ops.source_retry(tx, ns, replaced) if left and replaced else None
-            undated = version if before is not None and start is None and conflicts == "supersede" else None
-            again = replaced if said_at is None else source_id
-            returned = (
-                set() if fresh else await _ops.returned_targets(tx, ns, again, prior, resolved, retry, undated, said_at)
-            )
+            again = source_id if replaced or said_at is not None else None
+            known = () if (left and undone is None) or said_at else prior
+            returned = set() if fresh else await _ops.returned_targets(tx, ns, again, known, resolved, said_at)
             stored = replaced is not None and not fresh and await tx.node_exists(ns, L_SOURCE, source_node_id(replaced))
             added_to = None if replace_source else source_id
             returned |= await _resaved_targets(tx, ns, added_to, parsed_text, sizes, facts, resolved)
@@ -2447,7 +2446,6 @@ class SelfGraph:
                     sizes=sizes,
                     version=version,
                     unfinished=tracked,
-                    retry=_ops.retry_attempt(tracked, retry, prior, version, resolved, created_at),
                     waits=waits,
                     code_index=stopped is not None,
                 )
@@ -2630,7 +2628,6 @@ class SelfGraph:
                         created_at,
                         restates or completes,
                         source_version in had,
-                        stated,
                     )
                 )
                 found[:] = [*await _ops.recheck_value_changes(tx, ns, preferences, found), *notes]
@@ -2652,8 +2649,6 @@ class SelfGraph:
                         found.extend(notes)
                         await tx.upsert_nodes(ns, L_SOURCE_VERSION, marks)
                     await _ops.keep_witnesses(tx, ns, counted, marks)
-                    if retry and (restates or completes) and not incomplete:
-                        await _ops.discard_retry_evidence(tx, ns, source_id, source_version, stale - kept, retry)
                     closed = dict(marks).get(source_version)
                     await _ops.refresh_revived_counts(tx, ns, closed, relations, entities)
                     diff = SourceDiff(kept=sorted(produced & prior), added=sorted(produced - prior), retired=retired)
@@ -2673,7 +2668,9 @@ class SelfGraph:
             if source_id is not None and source_version is not None:
                 fields = version_fields(metadata, default_event_time)
                 part = incomplete or withheld
-                await link_version(tx, ns, source_id, source_version, fingerprint, part, fields, waits, recorded)
+                await link_version(
+                    tx, ns, source_id, source_version, fingerprint, part, fields, waits, recorded, tracked
+                )
             _log.debug(
                 "inserted %d entities, %d relations, %d preferences, %d decisions (source=%s)",
                 len(resolved.entities),

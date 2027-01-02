@@ -2,6 +2,7 @@ from contextlib import suppress
 from datetime import timedelta
 from itertools import count
 from json import loads
+from pathlib import Path
 
 import pytest
 from helpers import (
@@ -14,10 +15,23 @@ from helpers import (
     new_graph,
     run,
     store_calls,
+    unique_ns,
 )
 
-from selfgraph import EntityInput, Extraction, ExtractionError, RelationInput, ValidationError, _ops, client, provenance
+from selfgraph import (
+    EntityInput,
+    Extraction,
+    ExtractionError,
+    RelationInput,
+    SelfGraph,
+    SQLiteStore,
+    ValidationError,
+    _ops,
+    client,
+    provenance,
+)
 from selfgraph._serde import from_iso
+from selfgraph.stores._cypher import AutoCommitStore
 
 
 class CountingExtractor:
@@ -1258,156 +1272,68 @@ def test_2238_a_stopped_save_without_facts_is_cleared_and_a_finished_one_is_kept
     assert writes == [] and [w.source_id for w in run(g.insert.waiting())] == ["a.md"]
 
 
-def _put_edit(
-    g, text, company=None, stance="preference", source_id="a.md", event_time=None, replace_source=True, **options
-):
-    names = ["ann", "tea", *([company] if company else [])]
+_ONE_EMPLOYER = {"relations": [{"type": "WORKS_AT", "from": {"max_count": 1}}]}
+_EDITS = loads(Path(__file__).with_name("_stopped_edits.json").read_text())
+
+
+def _put_edit(g, text, company=None, stance=None, source="a", at=None, decision=None, options=None):
+    works = {"from_entity": "thing:ann", "type": "WORKS_AT", "to_entity": f"thing:{company}"}
+    drinks = {"subject_entity": "thing:ann", "stance": stance, "key": "drink", "value_entity": "thing:tea"}
     facts = {
-        "entities": [{"type": "Thing", "name": name} for name in names],
-        "relations": [{"from_entity": "thing:ann", "type": "WORKS_AT", "to_entity": f"thing:{company}"}]
-        if company
-        else [],
-        "preferences": [{"subject_entity": "thing:ann", "stance": stance, "key": "drink", "value_entity": "thing:tea"}]
-        if stance
-        else [],
+        "entities": [{"type": "Thing", "name": name} for name in ("ann", "tea", company) if name],
+        "relations": [works] if company else [],
+        "preferences": [drinks] if stance else [],
+        "decisions": [{"title": "Plan", "actor_entity": "thing:ann", "status": decision}] if decision else [],
     }
-    run(
-        g.insert.facts(facts, source_id=source_id)
-        if text is None
-        else g.insert.text(
-            text, source_id=source_id, facts=facts, replace_source=replace_source, event_time=event_time, **options
-        )
-    )
+    if text is None:
+        return run(g.insert.facts(facts, source_id=f"{source}.md"))
+    options = {"replace_source": True, **(options or {})}
+    return run(g.insert.text(text, source_id=f"{source}.md", facts=facts, event_time=at, **options))
 
 
-def _check_facts_after_ordinary_replacement(g):
-    _put_edit(g, "t2", "initech", source_id="b.md")
-    _put_edit(g, None, "globex", "disinterest", "b.md")
-    _put_edit(g, "t1", source_id="b.md")
-    _put_edit(g, None, None, "disinterest", "b.md")
-    assert [p.stance for p in run(g.preferences.list("thing:ann")).items] == ["disinterest"]
+def _unfinished(g):
+    rows = run(_ops._version_nodes(g.store, g.namespace, "a.md"))
+    return any(row.get("unfinished") or row.get("unfinished_at") for row in rows)
 
 
-@pytest.mark.skipif(AUTO_COMMIT, reason="auto-commit stores check both ordinary edits in the old stance case")
-def test_2347_ordinary_replacement_keeps_the_last_facts():
-    _check_facts_after_ordinary_replacement(fresh_graph("ordinary-facts"))
+class _AutoCommitSQLite(SQLiteStore):
+    transaction = AutoCommitStore.transaction
 
 
-_FIRST = ("Ann is at Acme.", "acme")
-_AGAIN = ("Ann works at Acme.", "acme")
-_EDITS = {
-    "reworded": ([_AGAIN],),
-    "same text": ([_FIRST],),
-    "two stops": ([_AGAIN, ("Ann still works at Acme.", "acme")],),
-    "reverted": ([("Ann works at Initech.", "initech")], _FIRST),
-    "first text": ([("Ann works at Initech.", "initech", "disinterest")], _FIRST),
-    "more facts": ([("Ann is on leave.", "acme")],),
-    "old stance": ([("T2", "acme", "disinterest")],),
-    "backfill": ([("x9", "initech", None, "a.md", "2024-06-01")], ("x2", "initech", None)),
-    "new source": ([("a1", "globex", None)],),
-    "lost employer": ([("a2", "initech", None)], ("a3", "initech", None)),
-    "insert facts": ([("T2", None, "preference")],),
-    "first save": ([("a1", "acme", "disinterest")],),
-    "changed retry": ([("a2", "acme", None)], ("a2", "globex", None)),
-}
-
-
-@pytest.mark.skipif(not AUTO_COMMIT, reason="only an auto-commit store keeps the writes before a cut")
 @pytest.mark.parametrize("case", _EDITS)
-def test_2347_an_edit_cut_off_and_run_again_keeps_the_same_current_facts(case, monkeypatch):
-    schema = {"relations": [{"type": "WORKS_AT", "from": {"max_count": 1}}]}
+def test_2347_an_edit_cut_off_and_run_again_ends_as_if_it_never_stopped(case, tmp_path, monkeypatch):
+    edit = _EDITS[case]
+    store = None if AUTO_COMMIT else _AutoCommitSQLite(str(tmp_path / "edits.sqlite"))
 
-    if case == "old stance":
-        _check_facts_after_ordinary_replacement(fresh_graph("ordinary-facts"))
-        g = fresh_graph("ordinary-stance")
-        _put_edit(g, "T1", None, "disinterest", "b.md")
-        _put_edit(g, "T2", None, "preference", "b.md", replace_source=False)
-        _put_edit(g, "T3", None, "disinterest", "c.md")
-        _put_edit(g, "T4", None, "preference", "b.md")
-        assert [p.stance for p in run(g.preferences.list("thing:ann")).items] == ["disinterest"]
-
-    edits, *retry = _EDITS[case]
-    last = retry[0] if retry else edits[-1]
-    options = {"metadata": {"page": 2}} if case == "same text" else {}
-    seeds = {
-        "old stance": [("T1", "initech", "disinterest"), ("T1", "globex")],
-        "backfill": [
-            ("y1", "globex", None, "b.md"),
-            ("x1", "acme", None, "a.md", "2024-01-01"),
-            ("x2", "initech", None),
-            ("y3", "acme", None, "b.md"),
-        ],
-        "new source": [("b1", "globex", None, "b.md"), ("c1", "acme", None, "c.md")],
-        "lost employer": [("b1", "initech", None, "b.md"), ("a1", "globex", None)],
-        "insert facts": [("T1", None, "preference")],
-        "first save": [],
-        "changed retry": [("a1", "globex", None), ("b1", "acme", None, "b.md")],
-    }
-
-    def outcome(edits, cut=None, dropped=False):
-        g = fresh_graph("edit-again", schema=schema, contradiction="supersede")
-        common = [_FIRST, ("Ann is at Globex.", "globex", "disinterest", "b.md")]
-        for step in seeds.get(case, [_FIRST] if case == "first text" else common):
+    def outcome(stopped, cut=None):
+        options = {"schema": _ONE_EMPLOYER, "contradiction": "supersede"}
+        g = SelfGraph(store=store, namespace=unique_ns("edit"), **options) if store else fresh_graph("edit", **options)
+        run(g.initialize())
+        for step in edit["before"]:
             _put_edit(g, *step)
-        if dropped or case == "more facts":
-            _put_edit(g, "Ann is on leave.", stance=None)
-        if case == "more facts":
-            _put_edit(g, "Ann now works at Globex.", "globex", "disinterest", "b.md")
-        prior = sorted(run(_ops.source_targets(g.store, g.namespace, "a.md")))
-        writes = []
-        for edit in edits:
-            with cut_store_write(g, monkeypatch, cut) as calls, suppress(ConnectionError):
-                _put_edit(g, *edit, **options)
-            writes = calls
-        stopped = [row for row in run(_ops._version_nodes(g.store, g.namespace, "a.md")) if row.get("unfinished")]
-        for row in stopped:
-            assert row.get("retry_json"), f"version {row['id']} did not save its retry snapshot"
-            assert loads(row["retry_json"])["targets"] == prior
-        if case == "insert facts":
-            _put_edit(g, None, None, "disinterest")
-        if case == "first save":
-            _put_edit(g, "b1", "globex", "preference", "b.md")
-        _put_edit(g, *last, **options)
-        rows = run(_ops._version_nodes(g.store, g.namespace, "a.md"))
-        assert not [row for row in rows if row.get("unfinished") or row.get("retry_json")]
-        relations = [(r.to_entity, r.source_count) for r in run(g.relations.list()).items]
-        if case == "changed retry" and (cut is not None or not edits):
-            assert relations in ([("thing:acme", 1)], [("thing:globex", 1)])
-            run(g.sources.erase("b.md"))
-            relations = [(r.to_entity, r.source_count) for r in run(g.relations.list()).items]
+        count = 0
+        for step in stopped:
+            with cut_store_write(g, monkeypatch, cut) as writes, suppress(ConnectionError):
+                _put_edit(g, *step)
+            count = len(writes)
+        marked = _unfinished(g)
+        for step in [*edit["between"], edit["again"]]:
+            _put_edit(g, *step)
+        assert not _unfinished(g)
+        relations = [[r.to_entity.removeprefix("thing:"), r.source_count] for r in run(g.relations.list()).items]
         stances = [p.stance for p in run(g.preferences.list("thing:ann")).items]
-        return (relations, stances), writes, stopped
+        return [relations, stances, [d.status for d in run(g.decisions.list()).items]], count, marked
 
-    for dropped in (True, False) if case == "reworded" else (False,):
-        want, _, _ = outcome([], dropped=dropped)
-        returns = dropped or case in ("first text", "more facts")
-        expected = {
-            "old stance": ([("thing:acme", 1)], ["disinterest"]),
-            "backfill": ([("thing:initech", 1)], []),
-            "new source": ([("thing:acme", 1)], []),
-            "lost employer": ([("thing:initech", 2)], []),
-            "insert facts": ([], ["preference"]),
-            "first save": ([("thing:acme", 1)], ["disinterest"]),
-            "changed retry": ([("thing:globex", 1)], []),
-        }
-        assert want == expected.get(
-            case, ([("thing:acme" if returns else "thing:globex", 1)], ["preference" if returns else "disinterest"])
-        )
-        _, writes, _ = outcome(edits, dropped=dropped)
-        marked = 0
-        cuts = {0, len(writes) // 2, len(writes) - 1}
-        for method in ("upsert_nodes", "create_edges"):
-            indices = [i for i, write in enumerate(writes) if write == method]
-            cuts.update(indices[:1] + indices[-1:])
-        if case in ("lost employer", "insert facts", "first save", "changed retry"):
-            cuts.update(range(len(writes)))
-        for cut in sorted(cuts):
-            got, _, stopped = outcome(edits, cut, dropped)
-            marked += bool(stopped)
-            newer = case == "first save" and got == ([("thing:globex", 1)], ["preference"])
-            if not newer and (case != "reverted" or stopped):
-                assert got == want, f"different facts at write cut {cut}"
-        assert marked
+    assert outcome([])[0] == edit["want"]
+    finished, count, _ = outcome(edit["stopped"])
+    found = False
+    for cut in sorted({*range(6, count, 8), count - 3}) if count and AUTO_COMMIT else range(count):
+        got, _, marked = outcome(edit["stopped"], cut)
+        assert got == (finished if found and not marked else edit["want"]), f"different facts at write cut {cut}"
+        found |= marked
+    assert found == bool(edit["stopped"])
+    if store:
+        run(store.close())
 
 
 async def _lost(*args, **kwargs):

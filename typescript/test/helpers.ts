@@ -444,6 +444,7 @@ export const STORE_WRITES = [
   "deleteNodesBy",
   "deleteEdges",
   "deleteEdgesTouchingByType",
+  "updateCurrentEdge",
 ] as const;
 
 /**

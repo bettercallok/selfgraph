@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+
 import { expect, it, vi } from "vitest";
 
 import {
@@ -5,120 +7,54 @@ import {
   type Extractor,
   type LLMClient,
   SelfGraph,
+  SQLiteStore,
   type SyncResult,
   ValidationError,
 } from "../src/index.js";
-import { currentVersions, sourceTargets, storedSchema, syncedSources } from "../src/ops.js";
+import { currentVersions, storedSchema, syncedSources } from "../src/ops.js";
+import type { GraphPrimitives } from "../src/protocols.js";
 import * as provenance from "../src/provenance.js";
+import { AutoCommitStore } from "../src/stores/cypherPrimitives.js";
 import { countStoreWrites, forEachStore, freshGraphs, type StoreSpec, storeCalls } from "./helpers.js";
 
-type Stance = "preference" | "disinterest" | null;
-type Edit = readonly [text: string | null, company?: string, stance?: Stance, sourceId?: string, at?: string];
-const putEdit = async (
-  g: SelfGraph,
-  [text, company, stance = company ? "preference" : null, source_id = "a.md", event_time]: Edit,
-  options = {},
-) => {
-  const names = ["ann", "tea", ...(company ? [company] : [])];
-  const works = { from_entity: "thing:ann", type: "WORKS_AT", to_entity: `thing:${company}` };
-  const facts = {
-    entities: names.map((name) => ({ type: "Thing", name })),
-    relations: company ? [works] : [],
-    preferences:
-      stance === null ? [] : [{ subject_entity: "thing:ann", stance, key: "drink", value_entity: "thing:tea" }],
-  };
-  if (text === null) await g.insert.facts(facts, { source_id });
-  else
-    await g.insert.text(text, { source_id, event_time: event_time ?? null, facts, replace_source: true, ...options });
-};
-
-const firstEdit: Edit = ["Ann is at Acme.", "acme"];
-const again: Edit = ["Ann works at Acme.", "acme"];
-const EDIT_CASES: Record<string, [Edit[], Edit?]> = {
-  reworded: [[again]],
-  "same text": [[firstEdit]],
-  "two stops": [[again, ["Ann still works at Acme.", "acme"]]],
-  reverted: [[["Ann works at Initech.", "initech"]], firstEdit],
-  "first text": [[["Ann works at Initech.", "initech", "disinterest"]], firstEdit],
-  "more facts": [[["Ann is on leave.", "acme"]]],
-  "old stance": [[["T2", "acme", "disinterest"]]],
-  backfill: [[["x9", "initech", null, "a.md", "2024-06-01"]], ["x2", "initech", null]],
-  "new source": [[["a1", "globex", null]]],
-  "lost employer": [[["a2", "initech", null]], ["a3", "initech", null]],
-  "insert facts": [[["T2", undefined, "preference"]]],
-  "first save": [[["a1", "acme", "disinterest"]]],
-  "changed retry": [[["a2", "acme", null]], ["a2", "globex", null]],
-};
-
-const employer = (text: string, company: string, sourceId?: string, at?: string): Edit => [
-  text,
-  company,
-  null,
-  sourceId,
-  at,
+type Step = [
+  text: string | null,
+  company?: string | null,
+  stance?: string | null,
+  source?: string,
+  at?: string | null,
+  decision?: string | null,
+  options?: object,
 ];
-const seeds: Record<string, Edit[]> = {
-  "old stance": [
-    ["T1", "initech", "disinterest"],
-    ["T1", "globex"],
-  ],
-  backfill: [
-    employer("y1", "globex", "b.md"),
-    employer("x1", "acme", "a.md", "2024-01-01"),
-    employer("x2", "initech"),
-    employer("y3", "acme", "b.md"),
-  ],
-  "new source": [employer("b1", "globex", "b.md"), employer("c1", "acme", "c.md")],
-  "lost employer": [employer("b1", "initech", "b.md"), employer("a1", "globex")],
-  "insert facts": [["T1", undefined, "preference"]],
-  "first save": [],
-  "changed retry": [employer("a1", "globex"), employer("b1", "acme", "b.md")],
-};
-const seedEdit = async (g: SelfGraph, kind: string, dropped: boolean) => {
-  const common: Edit[] = [firstEdit, ["Ann is at Globex.", "globex", "disinterest", "b.md"]];
-  for (const edit of seeds[kind] ?? (kind === "first text" ? [firstEdit] : common)) await putEdit(g, edit);
-  if (dropped || kind === "more facts") await putEdit(g, ["Ann is on leave."]);
-  if (kind === "more facts") await putEdit(g, ["Ann now works at Globex.", "globex", "disinterest", "b.md"]);
+type EditCase = Record<"before" | "stopped" | "between", Step[]> & { again: Step; want: unknown };
+const EDITS: Record<string, EditCase> = JSON.parse(
+  readFileSync(new URL("../../tests/_stopped_edits.json", import.meta.url), "utf8"),
+);
+
+const putEdit = async (g: SelfGraph, [text, company, stance, source = "a", at, decision, options]: Step) => {
+  const works = { from_entity: "thing:ann", type: "WORKS_AT", to_entity: `thing:${company}` };
+  const drinks = { subject_entity: "thing:ann", stance, key: "drink", value_entity: "thing:tea" };
+  const facts = {
+    entities: ["ann", "tea", ...(company ? [company] : [])].map((name) => ({ type: "Thing", name })),
+    relations: company ? [works] : [],
+    preferences: stance ? [drinks] : [],
+    decisions: decision ? [{ title: "Plan", actor_entity: "thing:ann", status: decision }] : [],
+  } as Parameters<SelfGraph["insert"]["facts"]>[0];
+  const source_id = `${source}.md`;
+  if (text === null) await g.insert.facts(facts, { source_id });
+  else await g.insert.text(text, { source_id, facts, replace_source: true, event_time: at ?? null, ...options });
 };
 
-function expectedEdit(kind: string, dropped: boolean): string[][] {
-  const returns = dropped || kind === "first text" || kind === "more facts";
-  const expected: Record<string, string[][]> = {
-    "old stance": [["thing:acme 1"], ["disinterest"]],
-    backfill: [["thing:initech 1"], []],
-    "new source": [["thing:acme 1"], []],
-    "lost employer": [["thing:initech 2"], []],
-    "insert facts": [[], ["preference"]],
-    "first save": [["thing:acme 1"], ["disinterest"]],
-    "changed retry": [["thing:globex 1"], []],
-  };
-  return expected[kind] ?? [[returns ? "thing:acme 1" : "thing:globex 1"], [returns ? "preference" : "disinterest"]];
-}
-
-function editCuts(writes: string[], kind: string): number[] {
-  const cuts = new Set([0, Math.floor(writes.length / 2), writes.length - 1]);
-  for (const method of ["upsertNodes", "createEdges"]) {
-    if (writes.includes(method)) cuts.add(writes.indexOf(method)).add(writes.lastIndexOf(method));
+class AutoCommitSQLite extends SQLiteStore {
+  override transaction<T>(fn: (tx: GraphPrimitives) => Promise<T>): Promise<T> {
+    return AutoCommitStore.prototype.transaction.call(this, fn) as Promise<T>;
   }
-  if (["lost employer", "insert facts", "first save", "changed retry"].includes(kind)) return writes.map((_, i) => i);
-  return [...cuts].sort((a, b) => a - b);
 }
 
-async function ordinaryEditKeepsTheNewerStance(g: SelfGraph): Promise<void> {
-  await putEdit(g, ["T1", undefined, "disinterest", "b.md"]);
-  await putEdit(g, ["T2", undefined, "preference", "b.md"], { replace_source: false });
-  await putEdit(g, ["T3", undefined, "disinterest", "c.md"]);
-  await putEdit(g, ["T4", undefined, "preference", "b.md"]);
-  expect((await g.preferences.list("thing:ann")).items.map((p) => p.stance)).toEqual(["disinterest"]);
-}
-
-async function factsAfterOrdinaryReplacement(g: SelfGraph): Promise<void> {
-  await putEdit(g, ["t2", "initech", "preference", "b.md"]);
-  await putEdit(g, [null, "globex", "disinterest", "b.md"]);
-  await putEdit(g, ["t1", undefined, "preference", "b.md"]);
-  await putEdit(g, [null, undefined, "disinterest", "b.md"]);
-  expect((await g.preferences.list("thing:ann")).items.map((p) => p.stance)).toEqual(["disinterest"]);
-}
+const unfinished = async (g: SelfGraph) =>
+  (await g.store.matchNodes(g.namespace, "SourceVersion", { equals: { source_id: "a.md" } })).some(
+    (row) => row.unfinished || row.unfinished_at,
+  );
 
 const failing = vi.hoisted(() => ({ op: null as string | null }));
 
@@ -353,72 +289,47 @@ function suite(spec: StoreSpec): void {
     expect((await g.insert.waiting()).map((w) => w.source_id)).toEqual(["a.md"]);
   });
 
-  it.skipIf(!spec.transactional)("2347 keeps the last facts after an ordinary replacement", async () => {
-    await factsAfterOrdinaryReplacement(open());
-  });
+  const everyCut = spec.name === "sqlite";
+  const autoCommit = everyCut ? freshGraphs({ ...spec, make: () => new AutoCommitSQLite(":memory:") }, "edit") : open;
 
-  it.each(spec.transactional ? [] : Object.keys(EDIT_CASES))(
-    "2347 reruns a cut off edit (%s)",
+  it.each(everyCut || !spec.transactional ? Object.keys(EDITS) : [])(
+    "2347 ends an edit cut off and run again as if it never stopped (%s)",
     { timeout: 600_000 },
-    async (kind) => {
+    async (name) => {
+      const { before, stopped, between, again, want } = EDITS[name]!;
       const schema = { relations: [{ type: "WORKS_AT", from: { max_count: 1 } }] };
-
-      if (kind === "old stance") {
-        await ordinaryEditKeepsTheNewerStance(open());
-        await factsAfterOrdinaryReplacement(open());
-      }
-      const [edits, last = edits.at(-1)!] = EDIT_CASES[kind]!;
-      const options = kind === "same text" ? { metadata: { page: 2 } } : {};
-
-      const marks = async (g: SelfGraph) => {
-        const rows = await g.store.matchNodes(g.namespace, "SourceVersion", { equals: { source_id: "a.md" } });
-        return rows.filter((row) => row.unfinished || row.retry_json);
-      };
-      const outcome = async (stopped: Edit[], dropped: boolean, cut: number | null = null) => {
-        const g = open({ schema, contradiction: "supersede" });
-        await seedEdit(g, kind, dropped);
-        const prior = [...(await sourceTargets(g.store, g.namespace, "a.md"))].sort();
-        let writes: string[] = [];
-        for (const edit of stopped) {
-          writes = await countStoreWrites(g, cut, async () => {
-            await putEdit(g, edit, options).catch((exc: Error) => expect(exc.message).toContain("connection lost"));
+      const outcome = async (steps: Step[], cut: number | null = null) => {
+        const g = autoCommit({ schema, contradiction: "supersede" });
+        await g.initialize();
+        for (const step of before) await putEdit(g, step);
+        let count = 0;
+        for (const step of steps) {
+          const writes = await countStoreWrites(g, cut, async () => {
+            await putEdit(g, step).catch((exc: Error) => expect(exc.message).toContain("connection lost"));
           });
+          count = writes.length;
         }
-        const pending = await marks(g);
-        for (const row of pending) {
-          expect(row.retry_json, `version ${row.id} did not save its retry snapshot`).toEqual(expect.any(String));
-          expect(JSON.parse(row.retry_json as string).targets).toEqual(prior);
-        }
-        const marked = pending.length > 0;
-        if (kind === "insert facts") await putEdit(g, [null, undefined, "disinterest"]);
-        if (kind === "first save") await putEdit(g, ["b1", "globex", "preference", "b.md"]);
-        await putEdit(g, last, options);
-        expect(await marks(g)).toEqual([]);
-        const employers = async () => (await g.relations.list()).items.map((r) => `${r.to_entity} ${r.source_count}`);
-        let relations = await employers();
-        if (kind === "changed retry" && (cut !== null || !stopped.length)) {
-          expect([["thing:acme 1"], ["thing:globex 1"]]).toContainEqual(relations);
-          await g.sources.erase("b.md");
-          relations = await employers();
-        }
+        const marked = await unfinished(g);
+        for (const step of [...between, again]) await putEdit(g, step);
+        expect(await unfinished(g)).toBe(false);
+        const relations = (await g.relations.list()).items.map((r) => [
+          r.to_entity.replace("thing:", ""),
+          r.source_count,
+        ]);
         const stances = (await g.preferences.list("thing:ann")).items.map((p) => p.stance);
-        return { state: [relations, stances], writes, marked };
+        return { facts: [relations, stances, (await g.decisions.list()).items.map((d) => d.status)], count, marked };
       };
 
-      for (const dropped of kind === "reworded" ? [true, false] : [false]) {
-        const want = (await outcome([], dropped)).state;
-        expect(want).toEqual(expectedEdit(kind, dropped));
-        const { writes } = await outcome(edits, dropped);
-        let marked = 0;
-        for (const cut of editCuts(writes, kind)) {
-          const got = await outcome(edits, dropped, cut);
-          marked += Number(got.marked);
-          if (!got.marked && kind === "reverted") continue;
-          const allowed = kind === "first save" ? [want, [["thing:globex 1"], ["preference"]]] : [want];
-          expect(allowed, `different facts at write cut ${cut}`).toContainEqual(got.state);
-        }
-        expect(marked).toBeGreaterThan(0);
+      expect((await outcome([])).facts).toEqual(want);
+      const finished = await outcome(stopped);
+      let found = false;
+      for (let cut = 0; cut < finished.count; cut++) {
+        if (!everyCut && cut % 8 !== 6 && cut !== finished.count - 3) continue;
+        const got = await outcome(stopped, cut);
+        expect(got.facts, `different facts at write cut ${cut}`).toEqual(found && !got.marked ? finished.facts : want);
+        found ||= got.marked;
       }
+      expect(found).toBe(stopped.length > 0);
     },
   );
 

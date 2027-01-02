@@ -87,7 +87,7 @@ export async function insertVersion(
  *
  * @param runner (GraphPrimitives): the graph runner.
  * @param ns (string): the namespace.
- * @param args ({ source_id: string; parsed_text: string | null; media_type: string; metadata: JsonObject | null; created_at: Date; event_time?: Date | null; chunking?: Chunking; incomplete?: boolean; sizes?: [number, number] | null; version?: string | null; unfinished?: boolean; retry?: ops.SourceRetry | null; waits?: boolean; code_index?: boolean }): the source id, parsed text, or null for insert.facts, media type, metadata, insert timestamp (content stored before keeps every field of its first insert), the time the content took effect, "markdown" chunking to split on headings and store each chunk's section, whether a chunk failed extraction, which marks the version incomplete until linkVersion, the chunk size and overlap from chunkSizes, or null for the defaults, the version id from insertVersion, or null for the one of the text, whether to mark the version unfinished until linkVersion, so the next write finds a stopped one, the versions current before the write, stored with that mark so the next write knows what the source stated before a stopped one, whether the text is saved without its facts, which marks the version waiting for them, and whether code.index writes the version, which is marked its own unless another insert wrote it too; any other insert takes that mark off until the version is replaced or retired, so the index never replaces or retires what it stored.
+ * @param args ({ source_id: string; parsed_text: string | null; media_type: string; metadata: JsonObject | null; created_at: Date; event_time?: Date | null; chunking?: Chunking; incomplete?: boolean; sizes?: [number, number] | null; version?: string | null; unfinished?: boolean; waits?: boolean; code_index?: boolean }): the source id, parsed text, or null for insert.facts, media type, metadata, insert timestamp (content stored before keeps every field of its first insert), the time the content took effect, "markdown" chunking to split on headings and store each chunk's section, whether a chunk failed extraction, which marks the version incomplete until linkVersion, the chunk size and overlap from chunkSizes, or null for the defaults, the version id from insertVersion, or null for the one of the text, whether to mark the version unfinished until linkVersion, with the time of the write, so the next one takes back what a stopped write left (see undoStopped), whether the text is saved without its facts, which marks the version waiting for them, and whether code.index writes the version, which is marked its own unless another insert wrote it too; any other insert takes that mark off until the version is replaced or retired, so the index never replaces or retires what it stored.
  * @return ([string, Evidence[], Props]): the source version id, the base evidence, and the version row as written.
  */
 export async function recordSource(
@@ -105,7 +105,6 @@ export async function recordSource(
     sizes?: [number, number] | null;
     version?: string | null;
     unfinished?: boolean;
-    retry?: ops.SourceRetry | null;
     waits?: boolean;
     code_index?: boolean;
   },
@@ -121,11 +120,16 @@ export async function recordSource(
   await loadTokenizer();
   const split = chunkBy(text, chunking, sizes);
   let stored = await runner.getNode(ns, L_SOURCE_VERSION, sv);
+  const unheld = stored !== null && ops.neverTookEffect(stored) ? stored : null;
+  if (unheld !== null && args.unfinished) stored = null;
+  else if (unheld !== null) {
+    stored = { ...unheld, created_at: toIso(args.created_at) };
+    await runner.upsertNode(ns, L_SOURCE_VERSION, sv, stored);
+  }
   const shared = stored?.code_index === false && (stored.replaced_by ?? null) === null;
-  const marks = {
+  const marks: Props = {
     ...(args.incomplete && { incomplete: true }),
-    ...(args.unfinished && { unfinished: true }),
-    ...(args.retry && { retry_json: pyJsonDumps(args.retry, { sortKeys: true }) }),
+    ...(args.unfinished && { unfinished: true, unfinished_at: toIso(args.created_at) }),
     ...(args.code_index && !shared && { code_index: true }),
   };
   if (stored?.code_index && !args.code_index) {
@@ -137,6 +141,7 @@ export async function recordSource(
     : {};
   if (stored === null) {
     stored = {
+      ...Object.fromEntries(Object.keys(unheld ?? {}).map((key) => [key, null])),
       id: sv,
       ns,
       source_id: sourceId,
@@ -240,6 +245,8 @@ export function appliedFields(stored: Props | null): { event_time: string | null
 /**
  * Stamp and link a recorded version to its source as the insert's last writes, so a failed insert is retried.
  *
+ * The unfinished mark comes off after the link, so a write that stops between the two is still found.
+ *
  * @param runner (GraphPrimitives): the graph runner.
  * @param ns (string): the namespace.
  * @param sourceId (string): the stable id of the source.
@@ -249,6 +256,7 @@ export function appliedFields(stored: Props | null): { event_time: string | null
  * @param fields (object | null): the insert's versionFields, stored apart from the version's own when they differ from the last applied ones, so the same insert is seen as unchanged next time.
  * @param waits (boolean): the text was saved without its facts, so the waiting mark stays.
  * @param recorded (Props | null): the row recordSource wrote, for a held group that cannot read it.
+ * @param replaces (boolean): the insert replaced the source, so it finished what a stopped one left. An insert that adds to the source leaves that mark for the next one that replaces it.
  */
 export async function linkVersion(
   runner: GraphPrimitives,
@@ -260,14 +268,16 @@ export async function linkVersion(
   fields: ReturnType<typeof versionFields> | null = null,
   waits = false,
   recorded: Props | null = null,
+  replaces = true,
 ): Promise<void> {
   const stored = (await runner.getNode(ns, L_SOURCE_VERSION, version)) ?? recorded;
+  const finishes = Boolean(stored?.unfinished) && !waits && (replaces || !stored?.unfinished_at);
   let changes: Props = {
     ...(fingerprint === null || stored?.extraction_fingerprint === fingerprint
       ? {}
       : { extraction_fingerprint: fingerprint }),
     ...(stored?.incomplete && !incomplete && !waits ? { incomplete: null } : {}),
-    ...(stored?.unfinished && !waits ? { unfinished: null, retry_json: null } : {}),
+    ...(finishes ? { unfinished: null, unfinished_at: null } : {}),
     ...(fields === null || deepEqual(fields, appliedFields(stored))
       ? {}
       : { applied_json: pyJsonDumps(fields, { sortKeys: true }) }),
@@ -279,13 +289,16 @@ export async function linkVersion(
       changes = {};
     }
   }
-  if (stored !== null && Object.keys(changes).length) {
+  const stamp = async () => {
+    if (stored === null || !Object.keys(changes).length) return;
     await runner.upsertNode(ns, L_SOURCE_VERSION, version, { ...stored, ...changes });
-  }
+  };
+  if (!finishes) await stamp();
   const props = { ns, id: childEdgeId(R_HAS_VERSION, version), revision: 1 };
   await runner.createEdges(ns, L_SOURCE, L_SOURCE_VERSION, [
     [R_HAS_VERSION, ids.sourceNodeId(sourceId), version, props],
   ]);
+  if (finishes) await stamp();
 }
 
 type Replacement = { at: string; by: string; known_at: string; until: string | null; valid_until?: string };

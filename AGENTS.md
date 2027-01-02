@@ -41,7 +41,8 @@ schema, `_tables.py` drafts one from table metadata, `_schema_import.py` reads o
 the graph as an Obsidian vault), `terms.py` maps schema terms to their
 surface forms, `resolution.py` merges duplicate entities on insert, `contradiction.py`
 is the LLM judge behind `contradiction="llm"`, `resources/` holds the
-typed CRUD and `graph.maintenance` (with `_maintenance.py`), `extraction/` runs LLM
+typed CRUD and `graph.maintenance` (with `_maintenance.py`), `_undo.py` takes back what a
+stopped `replace_source` left before the next one runs, `extraction/` runs LLM
 extraction, `retrieval.py` does seeded BFS/DFS/PageRank retrieval (BM25, schema synonym,
 and embedder seeding) and the `check_answerable` check, `llm/` wraps the
 LLM through litellm, `stores/` holds the backends (`_cypher.py` is the Cypher

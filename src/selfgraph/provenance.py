@@ -112,7 +112,6 @@ async def record_source(
     sizes: tuple[int, int] | None = None,
     version: str | None = None,
     unfinished: bool = False,
-    retry: _ops.SourceRetry | None = None,
     waits: bool = False,
     code_index: bool = False,
 ) -> tuple[str, list[Evidence], dict[str, Any]]:
@@ -130,8 +129,8 @@ async def record_source(
     @param incomplete (bool): a chunk failed extraction, so the version is marked incomplete until link_version.
     @param sizes (tuple[int, int] | None): the chunk size and overlap from chunk_sizes, or None for the defaults.
     @param version (str | None): the version id from insert_version, or None for the one of the text.
-    @param unfinished (bool): mark the version unfinished until link_version, so the next write finds a stopped one.
-    @param retry (SourceRetry | None): the pre-write targets and attempts saved with the unfinished mark.
+    @param unfinished (bool): mark the version unfinished until link_version, with the time of the write, so the
+        next one takes back what a stopped write left (see undo_stopped).
     @param waits (bool): the text is saved without its facts, so the version is marked waiting for them.
     @param code_index (bool): code.index writes the version, which is marked its own unless another insert wrote it too.
         Any other insert takes that mark off until the version is replaced or retired, so the index never replaces or
@@ -146,9 +145,15 @@ async def record_source(
     await runner.upsert_node(ns, L_SOURCE, source_node, {"id": source_node, "ns": ns, "source_id": source_id})
     split = chunk_by(parsed_text, chunking, sizes)
     stored = await runner.get_node(ns, L_SOURCE_VERSION, sv)
-    marks: dict[str, Any] = {k: True for k, held in (("incomplete", incomplete), ("unfinished", unfinished)) if held}
-    if retry is not None:
-        marks["retry_json"] = json.dumps(retry, sort_keys=True)
+    unheld = stored if stored is not None and _ops.never_took_effect(stored) else {}
+    if unheld and unfinished:
+        stored = None
+    elif unheld:
+        stored = {**unheld, "created_at": to_iso(created_at)}
+        await runner.upsert_node(ns, L_SOURCE_VERSION, sv, stored)
+    marks: dict[str, Any] = {"incomplete": True} if incomplete else {}
+    if unfinished:
+        marks |= {"unfinished": True, "unfinished_at": to_iso(created_at)}
     shared = stored is not None and stored.get("code_index") is False and stored.get("replaced_by") is None
     if code_index and not shared:
         marks["code_index"] = True
@@ -164,6 +169,7 @@ async def record_source(
             L_SOURCE_VERSION,
             sv,
             stored := {
+                **dict.fromkeys(unheld),
                 "id": sv,
                 "ns": ns,
                 "source_id": source_id,
@@ -251,8 +257,11 @@ async def link_version(
     fields: Mapping[str, str | None] | None = None,
     waits: bool = False,
     recorded: Mapping[str, Any] | None = None,
+    replaces: bool = True,
 ) -> None:
     """Stamp and link a recorded version to its source as the insert's last writes, so a failed insert is retried.
+
+    The unfinished mark comes off after the link, so a write that stops between the two is still found.
 
     @param runner (GraphPrimitives): the graph runner used to write the relationship.
     @param ns (str): the namespace the source belongs to.
@@ -264,8 +273,11 @@ async def link_version(
         when they differ from the last applied ones, so the same insert is seen as unchanged next time.
     @param waits (bool): the text was saved without its facts, so the waiting mark stays.
     @param recorded (Mapping[str, Any] | None): the row record_source wrote, for a held group that cannot read it.
+    @param replaces (bool): the insert replaced the source, so it finished what a stopped one left. An insert that adds
+        to the source leaves that mark for the next one that replaces it.
     """
     stored = await runner.get_node(ns, L_SOURCE_VERSION, version) or recorded or {}
+    finishes = bool(stored.get("unfinished")) and not waits and (replaces or not stored.get("unfinished_at"))
     changes = {
         **(
             {}
@@ -273,7 +285,7 @@ async def link_version(
             else {"extraction_fingerprint": fingerprint}
         ),
         **({"incomplete": None} if stored.get("incomplete") and not (incomplete or waits) else {}),
-        **({"unfinished": None, "retry_json": None} if stored.get("unfinished") and not waits else {}),
+        **({"unfinished": None, "unfinished_at": None} if finishes else {}),
         **({} if fields in (None, applied_fields(stored)) else {"applied_json": json.dumps(fields, sort_keys=True)}),
     }
     if stored.get("facts_state") is not None and not waits:
@@ -282,12 +294,14 @@ async def link_version(
         else:
             await clear_marks(runner, ns, [{**stored, **changes}])
             changes = {}
-    if stored and changes:
+    if changes and stored and not finishes:
         await runner.upsert_node(ns, L_SOURCE_VERSION, version, {**stored, **changes})
     props = {"ns": ns, "id": child_edge_id(R_HAS_VERSION, version), "revision": 1}
     await runner.create_edges(
         ns, L_SOURCE, L_SOURCE_VERSION, [(R_HAS_VERSION, _ids.source_node_id(source_id), version, props)]
     )
+    if changes and finishes:
+        await runner.upsert_node(ns, L_SOURCE_VERSION, version, {**stored, **changes})
 
 
 async def _versions_by_source(runner: GraphPrimitives, ns: str, source_ids: list[str]) -> dict[str, list[dict]]:

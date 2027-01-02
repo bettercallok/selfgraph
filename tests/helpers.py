@@ -297,6 +297,7 @@ STORE_WRITES = (
     "delete_nodes_by",
     "delete_edges",
     "delete_edges_touching_by_type",
+    "update_current_edge",
 )
 
 

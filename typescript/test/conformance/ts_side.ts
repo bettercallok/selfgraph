@@ -3946,7 +3946,7 @@ interface CutSourceRestoreState {
 async function cutSourceRestoreCase(
   store: KuzuStore,
   ns: string,
-  mode: "retire" | "replace",
+  mode: "retire" | "replace" | "reword",
   cut: number | "restore" | null,
 ): Promise<[number, CutSourceRestoreState]> {
   const schema = {
@@ -3974,14 +3974,14 @@ async function cutSourceRestoreCase(
   });
   const acme = ids.relationId("person:ann", "WORKS_AT", "company:acme");
   const globex = ids.relationId("person:ann", "WORKS_AT", "company:globex");
-  const act = () =>
-    mode === "retire"
-      ? graph.sources.retire("doc2")
-      : graph.insert.text("Ann moved on.", {
-          source_id: "doc2",
-          replace_source: true,
-          facts: { entities: [], relations: [] },
-        });
+  const act = () => {
+    if (mode === "retire") return graph.sources.retire("doc2");
+    const [text, source_id, facts] =
+      mode === "reword"
+        ? ["Ann has a job at Acme.", "doc1", worksAt("Acme")]
+        : ["Ann moved on.", "doc2", { entities: [], relations: [] }];
+    return graph.insert.text(text, { source_id, replace_source: true, facts });
+  };
   let writes = 0;
   if (cut === "restore") {
     const original = store.createEdges.bind(store);
@@ -4025,7 +4025,7 @@ export async function cutSourceRestore(
 ): Promise<Record<string, { whole: CutSourceRestoreState; restore_ok: boolean; failed_cuts: number[] }>> {
   const store = new KuzuStore(path);
   const out: Record<string, { whole: CutSourceRestoreState; restore_ok: boolean; failed_cuts: number[] }> = {};
-  for (const mode of ["retire", "replace"] as const) {
+  for (const mode of ["retire", "replace", "reword"] as const) {
     const [writes, whole] = await cutSourceRestoreCase(store, `${mode}-clean`, mode, null);
     const [, restoreState] = await cutSourceRestoreCase(store, `${mode}-restore`, mode, "restore");
     const failed_cuts: number[] = [];
