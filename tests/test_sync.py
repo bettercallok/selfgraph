@@ -1262,23 +1262,19 @@ def _put_edit(
     g, text, company=None, stance="preference", source_id="a.md", event_time=None, replace_source=True, **options
 ):
     names = ["ann", "tea", *([company] if company else [])]
-    works = {"from_entity": "thing:ann", "type": "WORKS_AT", "to_entity": f"thing:{company}"}
-    drinks = {
-        "subject_entity": "thing:ann",
-        "stance": stance,
-        "key": "drink",
-        "value_entity": "thing:tea",
-    }
     facts = {
         "entities": [{"type": "Thing", "name": name} for name in names],
-        "relations": [works] if company else [],
-        "preferences": [drinks] if stance else [],
+        "relations": [{"from_entity": "thing:ann", "type": "WORKS_AT", "to_entity": f"thing:{company}"}]
+        if company
+        else [],
+        "preferences": [{"subject_entity": "thing:ann", "stance": stance, "key": "drink", "value_entity": "thing:tea"}]
+        if stance
+        else [],
     }
-    if text is None:
-        run(g.insert.facts(facts, source_id=source_id))
-        return
     run(
-        g.insert.text(
+        g.insert.facts(facts, source_id=source_id)
+        if text is None
+        else g.insert.text(
             text, source_id=source_id, facts=facts, replace_source=replace_source, event_time=event_time, **options
         )
     )
@@ -1297,24 +1293,27 @@ def test_2347_ordinary_replacement_keeps_the_last_facts():
     _check_facts_after_ordinary_replacement(fresh_graph("ordinary-facts"))
 
 
+_FIRST = ("Ann is at Acme.", "acme")
+_AGAIN = ("Ann works at Acme.", "acme")
+_EDITS = {
+    "reworded": ([_AGAIN],),
+    "same text": ([_FIRST],),
+    "two stops": ([_AGAIN, ("Ann still works at Acme.", "acme")],),
+    "reverted": ([("Ann works at Initech.", "initech")], _FIRST),
+    "first text": ([("Ann works at Initech.", "initech", "disinterest")], _FIRST),
+    "more facts": ([("Ann is on leave.", "acme")],),
+    "old stance": ([("T2", "acme", "disinterest")],),
+    "backfill": ([("x9", "initech", None, "a.md", "2024-06-01")], ("x2", "initech", None)),
+    "new source": ([("a1", "globex", None)],),
+    "lost employer": ([("a2", "initech", None)], ("a3", "initech", None)),
+    "insert facts": ([("T2", None, "preference")],),
+    "first save": ([("a1", "acme", "disinterest")],),
+    "changed retry": ([("a2", "acme", None)], ("a2", "globex", None)),
+}
+
+
 @pytest.mark.skipif(not AUTO_COMMIT, reason="only an auto-commit store keeps the writes before a cut")
-@pytest.mark.parametrize(
-    "case",
-    [
-        "reworded",
-        "same text",
-        "two stops",
-        "reverted",
-        "first text",
-        "more facts",
-        "old stance",
-        "backfill",
-        "new source",
-        "lost employer",
-        "insert facts",
-        "first save",
-    ],
-)
+@pytest.mark.parametrize("case", _EDITS)
 def test_2347_an_edit_cut_off_and_run_again_keeps_the_same_current_facts(case, monkeypatch):
     schema = {"relations": [{"type": "WORKS_AT", "from": {"max_count": 1}}]}
 
@@ -1327,59 +1326,33 @@ def test_2347_an_edit_cut_off_and_run_again_keeps_the_same_current_facts(case, m
         _put_edit(g, "T4", None, "preference", "b.md")
         assert [p.stance for p in run(g.preferences.list("thing:ann")).items] == ["disinterest"]
 
-    first, again = ("Ann is at Acme.", "acme"), ("Ann works at Acme.", "acme")
-    edits, last, options = [again], again, {}
-    if case == "same text":
-        edits, last, options = [first], first, {"metadata": {"page": 2}}
-    elif case == "two stops":
-        edits.append(last := ("Ann still works at Acme.", "acme"))
-    elif case == "reverted":
-        edits, last = [("Ann works at Initech.", "initech")], first
-    elif case == "first text":
-        edits, last = [("Ann works at Initech.", "initech", "disinterest")], first
-    elif case == "more facts":
-        last = ("Ann is on leave.", "acme")
-        edits = [last]
-
-    new_cases = {
-        "old stance": ([("T1", "initech", "disinterest"), ("T1", "globex")], ("T2", "acme", "disinterest")),
-        "backfill": (
-            [
-                ("y1", "globex", None, "b.md"),
-                ("x1", "acme", None, "a.md", "2024-01-01"),
-                ("x2", "initech", None),
-                ("y3", "acme", None, "b.md"),
-            ],
+    edits, *retry = _EDITS[case]
+    last = retry[0] if retry else edits[-1]
+    options = {"metadata": {"page": 2}} if case == "same text" else {}
+    seeds = {
+        "old stance": [("T1", "initech", "disinterest"), ("T1", "globex")],
+        "backfill": [
+            ("y1", "globex", None, "b.md"),
+            ("x1", "acme", None, "a.md", "2024-01-01"),
             ("x2", "initech", None),
-        ),
-        "new source": ([("b1", "globex", None, "b.md"), ("c1", "acme", None, "c.md")], ("a1", "globex", None)),
-        "lost employer": ([("b1", "initech", None, "b.md"), ("a1", "globex", None)], ("a3", "initech", None)),
-        "insert facts": ([("T1", None, "preference")], ("T2", None, "preference")),
-        "first save": ([], ("a1", "acme", "disinterest")),
+            ("y3", "acme", None, "b.md"),
+        ],
+        "new source": [("b1", "globex", None, "b.md"), ("c1", "acme", None, "c.md")],
+        "lost employer": [("b1", "initech", None, "b.md"), ("a1", "globex", None)],
+        "insert facts": [("T1", None, "preference")],
+        "first save": [],
+        "changed retry": [("a1", "globex", None), ("b1", "acme", None, "b.md")],
     }
-    if case in new_cases:
-        seed, last = new_cases[case]
-        edits = {
-            "backfill": [("x9", "initech", None, "a.md", "2024-06-01")],
-            "lost employer": [("a2", "initech", None)],
-        }.get(case, [last])
 
-    def setup(g, dropped):
-        if case in new_cases:
-            for step in seed:
-                _put_edit(g, *step)
-            return
-        _put_edit(g, *first)
-        if case != "first text":
-            _put_edit(g, "Ann is at Globex.", "globex", "disinterest", "b.md")
+    def outcome(edits, cut=None, dropped=False):
+        g = fresh_graph("edit-again", schema=schema, contradiction="supersede")
+        common = [_FIRST, ("Ann is at Globex.", "globex", "disinterest", "b.md")]
+        for step in seeds.get(case, [_FIRST] if case == "first text" else common):
+            _put_edit(g, *step)
         if dropped or case == "more facts":
             _put_edit(g, "Ann is on leave.", stance=None)
         if case == "more facts":
             _put_edit(g, "Ann now works at Globex.", "globex", "disinterest", "b.md")
-
-    def outcome(edits, cut=None, dropped=False):
-        g = fresh_graph("edit-again", schema=schema, contradiction="supersede")
-        setup(g, dropped)
         prior = sorted(run(_ops.source_targets(g.store, g.namespace, "a.md")))
         writes = []
         for edit in edits:
@@ -1398,6 +1371,10 @@ def test_2347_an_edit_cut_off_and_run_again_keeps_the_same_current_facts(case, m
         rows = run(_ops._version_nodes(g.store, g.namespace, "a.md"))
         assert not [row for row in rows if row.get("unfinished") or row.get("retry_json")]
         relations = [(r.to_entity, r.source_count) for r in run(g.relations.list()).items]
+        if case == "changed retry" and (cut is not None or not edits):
+            assert relations in ([("thing:acme", 1)], [("thing:globex", 1)])
+            run(g.sources.erase("b.md"))
+            relations = [(r.to_entity, r.source_count) for r in run(g.relations.list()).items]
         stances = [p.stance for p in run(g.preferences.list("thing:ann")).items]
         return (relations, stances), writes, stopped
 
@@ -1411,25 +1388,26 @@ def test_2347_an_edit_cut_off_and_run_again_keeps_the_same_current_facts(case, m
             "lost employer": ([("thing:initech", 2)], []),
             "insert facts": ([], ["preference"]),
             "first save": ([("thing:acme", 1)], ["disinterest"]),
+            "changed retry": ([("thing:globex", 1)], []),
         }
         assert want == expected.get(
             case, ([("thing:acme" if returns else "thing:globex", 1)], ["preference" if returns else "disinterest"])
         )
         _, writes, _ = outcome(edits, dropped=dropped)
-        marked, failed = 0, {}
+        marked = 0
         cuts = {0, len(writes) // 2, len(writes) - 1}
         for method in ("upsert_nodes", "create_edges"):
             indices = [i for i, write in enumerate(writes) if write == method]
             cuts.update(indices[:1] + indices[-1:])
-        if case in ("lost employer", "insert facts", "first save"):
+        if case in ("lost employer", "insert facts", "first save", "changed retry"):
             cuts.update(range(len(writes)))
         for cut in sorted(cuts):
             got, _, stopped = outcome(edits, cut, dropped)
             marked += bool(stopped)
             newer = case == "first save" and got == ([("thing:globex", 1)], ["preference"])
-            if got != want and not newer and (case != "reverted" or stopped):
-                failed[cut] = got
-        assert failed == {} and marked > 0
+            if not newer and (case != "reverted" or stopped):
+                assert got == want, f"different facts at write cut {cut}"
+        assert marked
 
 
 async def _lost(*args, **kwargs):

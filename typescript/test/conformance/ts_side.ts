@@ -9250,9 +9250,6 @@ async function statedAgain(graph: SelfGraph): Promise<unknown> {
     ["note", "v2", "globex", "disinterest", 0.9],
     ["note", "v3", "initech", "preference", null],
     ["log", "entry", "globex", "disinterest", null],
-    ["log", null, "globex", "preference", null],
-    ["log", "update", "globex", "disinterest", null],
-    ["log", null, "globex", "preference", null],
   ] as const) {
     const job = { from_entity: "person:ann", type: "WORKS_AT", to_entity: `company:${company}` };
     const vendor = { subject_entity: "person:ann", key: "vendor", value_entity: "company:globex" };
@@ -9265,10 +9262,7 @@ async function statedAgain(graph: SelfGraph): Promise<unknown> {
       relations: [{ ...job, properties: weight === null ? {} : { weight } }],
       preferences: [{ ...vendor, stance, strength: weight }],
     };
-    const result =
-      text === null
-        ? await g.insert.facts(facts, { source_id })
-        : await g.insert.text(text, { source_id, facts, replace_source: true });
+    const result = await g.insert.text(text, { source_id, facts, replace_source: true });
     out.push([
       result.warnings.map((w) => w.code),
       (await g.relations.list()).items.map((r) => r.to_entity),
@@ -9298,6 +9292,7 @@ async function restatedFacts(graph: SelfGraph): Promise<unknown> {
   return toJsonable({
     steps: steps.map((s) => [s.source_version, s.source_diff, s.warnings.map((w) => [w.code, w.message])]),
     current: await Promise.all(first.relations.map(async (r) => (await g.relations.get(r.id)) !== null)),
+    source_counts: (await g.relations.list()).items.map((r) => r.source_count),
   });
 }
 

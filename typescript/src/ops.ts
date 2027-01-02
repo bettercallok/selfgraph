@@ -9639,21 +9639,14 @@ export interface SourceRetry {
  * @param runner (Runner): graph runner.
  * @param ns (string): namespace.
  * @param sourceId (string): the replaced source.
- * @param prior (ReadonlySet<string>): its targets if no unfinished mark was stored.
- * @return (SourceRetry): the original targets and the possible invalidators by attempted write time.
+ * @return (SourceRetry | null): the original targets and the possible invalidators, if marked unfinished.
  */
-export async function sourceRetry(
-  runner: Runner,
-  ns: string,
-  sourceId: string,
-  prior: ReadonlySet<string>,
-): Promise<SourceRetry> {
+export async function sourceRetry(runner: Runner, ns: string, sourceId: string): Promise<SourceRetry | null> {
   const unfinished = (await versionNodes(runner, ns, sourceId)).filter((row) => row.unfinished);
+  if (!unfinished.length) return null;
   const saved = unfinished.map((row) => loadsStored<Partial<SourceRetry>>(row, "retry_json", {}, "object"));
   return {
-    targets:
-      saved.find((entry) => entry.targets !== undefined)?.targets ??
-      (unfinished.length ? [] : [...prior].sort(comparePy)),
+    targets: saved.find((entry) => entry.targets !== undefined)?.targets ?? [],
     attempts: Object.assign({}, ...saved.map((entry) => entry.attempts)),
   };
 }
@@ -9692,16 +9685,53 @@ export function retryAttempt(
   };
 }
 
+/**
+ * Recount and discard unstated evidence first written by a stopped attempt on the retained version.
+ * @param runner (Runner): the active write runner.
+ * @param ns (string): the namespace.
+ * @param sourceId (string): the source being replaced.
+ * @param version (string): the version the replacement keeps.
+ * @param stale (readonly string[]): the targets the retry did not retain.
+ * @param retry (SourceRetry): the earlier attempts of this replacement.
+ * @return (Promise<void>): nothing.
+ */
+export async function discardRetryEvidence(
+  runner: Runner,
+  ns: string,
+  sourceId: string,
+  version: string,
+  stale: readonly string[],
+  retry: SourceRetry,
+): Promise<void> {
+  const attempts = new Map(Object.entries(retry.attempts).filter(([, ids]) => ids.includes(version)));
+  const targets = new Set([...attempts.values()].flat());
+  const candidates = stale.filter((id) => targets.has(id));
+  const support = await nodesWhere(runner, ns, L_EVIDENCE, "target_id", candidates);
+  const discarded = new Map<string, string>();
+  const retained = support.filter((r) => {
+    const target = String(r.target_id);
+    if (r.source_id !== sourceId || r.source_version !== version) return true;
+    if (!attempts.get(String(r.created_at))?.includes(target)) return true;
+    discarded.set(idOf(r), target);
+    return false;
+  });
+  if (!discarded.size) return;
+  const live = await liveSources(runner, ns, retained);
+  const counts = [...discarded.values()].map((target) => [target, live.get(target)?.size ?? 0] as const);
+  await writeSourceCounts(runner, ns, new Map(counts));
+  for (const batch of batches([...discarded.keys()])) await runner.deleteNodes(ns, L_EVIDENCE, batch);
+}
+
 /** Find restated edges retired by a stopped attempt. */
 async function retiredInRetry(
   runner: Runner,
   ns: string,
-  ids: string[],
+  ids: readonly string[],
   kind: "relation" | "preference",
   attempts: SourceRetry["attempts"],
   initial: boolean,
 ): Promise<string[]> {
-  const found = await relationVersions(runner, ns, ids.sort(comparePy), kind);
+  const found = await relationVersions(runner, ns, [...ids].sort(comparePy), kind);
   const retired: string[] = [];
   for (const [id, edges] of found) {
     const props = newestEdge(edges)!.props;
@@ -9861,16 +9891,8 @@ export async function returnedTargets(
     for (const id of await ownRetiredStances(runner, ns, sourceId, candidates, standing, first)) dropped.add(id);
   }
   if (undatedVersion !== null) {
-    const undated = facts.relations
-      .filter((r) => r.event_time == null)
-      .map((r) => r.id || ids.relationId(r.from_entity, r.type, r.to_entity));
-    const restored = await backfilledTargets(
-      runner,
-      ns,
-      sourceId,
-      undatedVersion,
-      undated.filter((id) => standing.has(id)),
-    );
+    const undated = relations.filter((id, index) => standing.has(id) && facts.relations[index]!.event_time == null);
+    const restored = await backfilledTargets(runner, ns, sourceId, undatedVersion, undated);
     for (const id of restored) dropped.add(id);
   }
   const rows = await nodesWhere(runner, ns, L_EVIDENCE, "target_id", [...dropped].sort(comparePy), {

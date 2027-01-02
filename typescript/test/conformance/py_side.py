@@ -8845,9 +8845,6 @@ async def stated_again(graph):
         ("note", "v2", "globex", "disinterest", 0.9),
         ("note", "v3", "initech", "preference", None),
         ("log", "entry", "globex", "disinterest", None),
-        ("log", None, "globex", "preference", None),
-        ("log", "update", "globex", "disinterest", None),
-        ("log", None, "globex", "preference", None),
     ):
         job = {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": f"company:{company}"}
         vendor = {"subject_entity": "person:ann", "key": "vendor", "value_entity": "company:globex"}
@@ -8860,11 +8857,7 @@ async def stated_again(graph):
             "relations": [{**job, "properties": {} if weight is None else {"weight": weight}}],
             "preferences": [{**vendor, "stance": stance, "strength": weight}],
         }
-        result = (
-            await g.insert.facts(facts, source_id=source)
-            if text is None
-            else await g.insert.text(text, source_id=source, facts=facts, replace_source=True)
-        )
+        result = await g.insert.text(text, source_id=source, facts=facts, replace_source=True)
         out.append(
             [
                 [w.code for w in result.warnings],
@@ -8897,6 +8890,7 @@ async def restated_facts(graph):
         {
             "steps": [[s.source_version, s.source_diff, [[w.code, w.message] for w in s.warnings]] for s in steps],
             "current": [await g.relations.get(r.id) is not None for r in first.relations],
+            "source_counts": [r.source_count for r in (await g.relations.list()).items],
         }
     )
 

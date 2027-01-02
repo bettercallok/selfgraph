@@ -8821,19 +8821,20 @@ class SourceRetry(TypedDict):
     attempts: dict[str, list[str]]
 
 
-async def source_retry(runner: GraphPrimitives, ns: str, source_id: str, prior: set[str]) -> SourceRetry:
+async def source_retry(runner: GraphPrimitives, ns: str, source_id: str) -> SourceRetry | None:
     """Recover the pre-write targets and possible invalidators of a stopped replacement.
 
     @param runner (GraphPrimitives): graph runner.
     @param ns (str): namespace.
     @param source_id (str): the replaced source.
-    @param prior (set[str]): its targets if no unfinished mark was stored.
-    @return (SourceRetry): the original targets and the possible invalidators by attempted write time.
+    @return (SourceRetry | None): the original targets and the possible invalidators, if marked unfinished.
     """
     unfinished = [row for row in await _version_nodes(runner, ns, source_id) if row.get("unfinished")]
+    if not unfinished:
+        return None
     saved = [_stored_json(row, "retry_json", {}, dict) for row in unfinished]
     snapshots = [cast(SourceRetry, entry) for entry in saved if entry]
-    targets = snapshots[0]["targets"] if snapshots else [] if unfinished else sorted(prior)
+    targets = snapshots[0]["targets"] if snapshots else []
     attempts = {at: ids for entry in snapshots for at, ids in entry["attempts"].items()}
     return {"targets": targets, "attempts": attempts}
 
@@ -8869,6 +8870,36 @@ def retry_attempt(
     targets, attempts = (sorted(prior), {}) if retry is None else (retry["targets"], retry["attempts"])
     possible = sorted({version} | relation_ids(facts.relations) | _preference_ids(facts.preferences))
     return {"targets": targets, "attempts": {**attempts, to_iso(at) or "": possible}}
+
+
+async def discard_retry_evidence(
+    runner: GraphPrimitives, ns: str, source_id: str, version: str, stale: set[str], retry: SourceRetry
+) -> None:
+    """Recount and discard unstated evidence first written by a stopped attempt on the retained version.
+
+    @param runner (GraphPrimitives): the active write runner.
+    @param ns (str): the namespace.
+    @param source_id (str): the source being replaced.
+    @param version (str): the version the replacement keeps.
+    @param stale (set[str]): the targets the retry did not retain.
+    @param retry (SourceRetry): the earlier attempts of this replacement.
+    @return (None): nothing.
+    """
+    attempts = {at: stale.intersection(ids) for at, ids in retry["attempts"].items() if version in ids}
+    targets = sorted(set().union(*attempts.values()))
+    support = await _nodes_where(runner, ns, L_EVIDENCE, "target_id", targets)
+    discarded = {
+        r["id"]: r["target_id"]
+        for r in support
+        if r["source_id"] == source_id
+        and r["source_version"] == version
+        and r["target_id"] in attempts.get(r.get("created_at"), ())
+    }
+    if discarded:
+        live = await _live_sources(runner, ns, [r for r in support if r["id"] not in discarded])
+        await _write_source_counts(runner, ns, {target: len(live.get(target, ())) for target in discarded.values()})
+        for batch in _batches(list(discarded)):
+            await runner.delete_nodes(ns, L_EVIDENCE, batch)
 
 
 async def _retired_in_retry(
@@ -11269,15 +11300,8 @@ async def _supersede_source(
         await _drop_statements(runner, ns, [r for rid in unsure for r in support.get(rid, [])], by, known)
     if keep is not None and historical_marks is not None:
         await _end_backfill(runner, ns, source_id, keep, head, rows, histories, at, known, revived, whole.counts.keys())
-    await _restore_stances(
-        runner,
-        ns,
-        stances,
-        partial(_source_support, runner, ns, source_id, head, restated=restated, stated=stated),
-        at,
-        known,
-        erased,
-    )
+    still_stated = partial(_source_support, runner, ns, source_id, head, restated=restated, stated=stated)
+    await _restore_stances(runner, ns, stances, still_stated, at, known, erased)
     marks = historical_marks or []
     for row in rows if historical_marks is None else []:
         history = histories[row["id"]]

@@ -185,10 +185,6 @@ print(result.source_diff)  # kept, added, and retired relation ids
   fact another source still states when [facts](#facts-with-their-text) given
   with a text the source held before drop it: the stored version's evidence
   for it still counts.
-- Limit on auto-commit stores: if a replacement stops partway and the retry
-  states different facts, a relation from the stopped write can still count
-  that source. It can remain current after the only other source stating it
-  is erased.
 - Each retired relation adds a `fact_retired_by_source` warning. Entities are
   never deleted; one left with no facts shows up in
   [readiness](trust.md#readiness) as `orphan_entity`. When all its evidence is

@@ -2389,7 +2389,7 @@ class SelfGraph:
                 await _ops.require_max_count(tx, ns, caps, resolved.relations, start, created_at, said_at)
             await _ops.require_relation_identities(tx, ns, resolved.relations)
             await _ops.require_preference_identities(tx, ns, resolved.preferences)
-            retry = await _ops.source_retry(tx, ns, replaced, prior) if left and replaced else None
+            retry = await _ops.source_retry(tx, ns, replaced) if left and replaced else None
             undated = version if before is not None and start is None and conflicts == "supersede" else None
             again = replaced if said_at is None else source_id
             returned = (
@@ -2652,6 +2652,8 @@ class SelfGraph:
                         found.extend(notes)
                         await tx.upsert_nodes(ns, L_SOURCE_VERSION, marks)
                     await _ops.keep_witnesses(tx, ns, counted, marks)
+                    if retry and (restates or completes) and not incomplete:
+                        await _ops.discard_retry_evidence(tx, ns, source_id, source_version, stale - kept, retry)
                     closed = dict(marks).get(source_version)
                     await _ops.refresh_revived_counts(tx, ns, closed, relations, entities)
                     diff = SourceDiff(kept=sorted(produced & prior), added=sorted(produced - prior), retired=retired)
